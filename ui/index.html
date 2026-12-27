@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KofiPrint — Batch Print</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>KofiPrint</h1>
+        <span class="subtitle">Batch Print</span>
+      </div>
+
+      <label class="field grow">
+        <span>Printer</span>
+        <span class="row-inline">
+          <select id="printerSelect" aria-label="Printer"></select>
+          <button id="refreshPrintersBtn" type="button" title="Refresh printer list">Refresh</button>
+        </span>
+      </label>
+
+      <label class="field">
+        <span>Post-job delay (s)</span>
+        <input id="delayInput" type="number" min="0" step="1" value="5" aria-label="Global post-job delay in seconds" />
+      </label>
+
+      <label class="field">
+        <span>Copies</span>
+        <input id="copiesInput" type="number" min="1" step="1" value="1" aria-label="Copies per file" />
+      </label>
+
+      <label class="field checkbox">
+        <span>Continue on error</span>
+        <input id="continueCheckbox" type="checkbox" checked aria-label="Continue on error" />
+      </label>
+    </header>
+
+    <div id="warnings" class="warnings" hidden></div>
+    <div id="notice" class="notice" hidden></div>
+
+    <main>
+      <section id="dropzone" class="dropzone" aria-label="File queue">
+        <p>
+          Drag &amp; drop <strong>.pdf</strong>, <strong>.docx</strong>, <strong>.png</strong> or
+          <strong>.jpg</strong> files here, or use:
+        </p>
+        <div class="row-inline">
+          <button id="addFilesBtn" type="button">Add Files…</button>
+          <button id="addFolderBtn" type="button">Add Folder…</button>
+          <button id="clearBtn" type="button" class="danger-ghost">Clear queue</button>
+        </div>
+      </section>
+
+      <section class="queue-wrap">
+        <table class="queue">
+          <thead>
+            <tr>
+              <th class="col-order">#</th>
+              <th>Filename</th>
+              <th class="col-format">Format</th>
+              <th class="col-delay">Delay override (s)</th>
+              <th class="col-status">Status</th>
+              <th class="col-actions">Order</th>
+            </tr>
+          </thead>
+          <tbody id="queueBody"></tbody>
+        </table>
+        <p id="queueEmpty" class="queue-empty">Queue is empty — add files to get started.</p>
+      </section>
+    </main>
+
+    <footer class="transport">
+      <div class="transport-buttons">
+        <button id="startBtn" type="button" class="primary">Start Batch</button>
+        <button id="pauseBtn" type="button" disabled>Pause</button>
+        <button id="skipBtn" type="button" disabled>Skip Wait</button>
+        <button id="cancelBtn" type="button" class="danger">Cancel</button>
+      </div>
+      <div class="progress-area">
+        <div class="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+        <p id="progressText" class="progress-text">0/0</p>
+      </div>
+      <p id="messageText" class="message" aria-live="polite"></p>
+    </footer>
+
+    <script src="./main.js" defer></script>
+  </body>
+</html>
