@@ -48,6 +48,8 @@ cargo tauri build         # release installers/bundles
 cargo run --manifest-path src-tauri/Cargo.toml
 ```
 
+Maintainers cut a release by pushing a version tag (`v0.1.0`); GitHub Actions then builds **draft** Windows (`.msi`/`-setup.exe`) and Linux (`.deb`/`.AppImage`) installers for review before publishing.
+
 ## Test the full loop safely
 
 Use a virtual printer so you don't waste paper:
