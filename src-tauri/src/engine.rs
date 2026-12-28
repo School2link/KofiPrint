@@ -441,8 +441,7 @@ impl<B: PrintBackend> BatchEngine<B> {
             }) else {
                 break;
             };
-            let job_id_owned = job.id.clone();
-            let job_id = job_id_owned.as_str();
+            let job_id = &job.id;
             index += 1;
 
             let effective_style = merge_print_style(&job.print_style, &config.default_style);
