@@ -39,6 +39,13 @@
       <button id="settingsBtn" type="button" title="Default print styles and saved settings">⚙ Settings</button>
     </header>
 
+    <div id="updateBanner" class="update-banner" hidden>
+      <span id="updateText"></span>
+      <span class="row-inline">
+        <button id="updateOpenBtn" type="button" class="small primary">Download update</button>
+        <button id="updateDismissBtn" type="button" class="small">Dismiss</button>
+      </span>
+    </div>
     <div id="warnings" class="warnings" hidden></div>
     <div id="notice" class="notice" hidden></div>
 
@@ -72,16 +79,24 @@
       </div>
 
       <section class="queue-wrap">
+        <div class="sort-bar">
+          <span class="sort-label">Sort queue:</span>
+          <button type="button" class="small sort-btn" data-sort="filename">Filename</button>
+          <button type="button" class="small sort-btn" data-sort="format">Format</button>
+          <button type="button" class="small sort-btn" data-sort="pages">Pages</button>
+          <button type="button" class="small sort-btn" data-sort="size">Size</button>
+          <button type="button" class="small sort-btn" data-sort="status">Status</button>
+        </div>
         <table class="queue">
           <thead>
             <tr>
               <th class="col-select"><span class="sr-only">Select</span></th>
               <th class="col-order">#</th>
-              <th>Filename</th>
-              <th class="col-format">Format / Pages</th>
+              <th><button type="button" class="sort-header" data-sort="filename">Filename <span class="sort-ind"></span></button></th>
+              <th class="col-format"><button type="button" class="sort-header" data-sort="format">Format / Pages <span class="sort-ind"></span></button></th>
               <th class="col-style">Print style</th>
               <th class="col-delay">Delay override (s)</th>
-              <th class="col-status">Status</th>
+              <th class="col-status"><button type="button" class="sort-header" data-sort="status">Status <span class="sort-ind"></span></button></th>
               <th class="col-actions">Actions</th>
             </tr>
           </thead>
@@ -97,6 +112,7 @@
         <button id="pauseBtn" type="button" disabled>Pause</button>
         <button id="skipBtn" type="button" disabled>Skip Wait</button>
         <button id="cancelBtn" type="button" class="danger">Cancel</button>
+        <button id="resetBtn" type="button" class="danger-ghost" disabled>Reset Task</button>
         <button id="exportReportBtn" type="button" disabled>Export report…</button>
       </div>
       <div class="progress-area">
@@ -141,6 +157,12 @@
           <label class="field checkbox inline"><input id="setContinue" type="checkbox" /><span>Continue on error</span></label>
           <label class="field checkbox inline"><input id="setRecursive" type="checkbox" /><span>Include subfolders when adding folders</span></label>
           <label class="field checkbox inline"><input id="setReport" type="checkbox" /><span>Print a report page at the end of a successful batch</span></label>
+          <label class="field checkbox inline"><input id="setRemovePrinted" type="checkbox" /><span>Remove printed files from the queue after batch</span></label>
+          <label class="field checkbox inline"><input id="setCheckUpdates" type="checkbox" /><span>Check for updates on startup</span></label>
+        </div>
+        <div class="row-inline">
+          <button id="checkUpdatesBtn" type="button" class="small">Check for updates now</button>
+          <span id="appVersionLabel" class="muted-note"></span>
         </div>
 
         <h3>Default print style</h3>
@@ -183,6 +205,23 @@
             <button id="settingsCancelBtn" type="button">Cancel</button>
             <button id="settingsSaveBtn" type="button" class="primary">Save settings</button>
           </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirmation modal (e.g. Reset Task) -->
+    <div id="confirmModal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+        <div class="modal-head">
+          <h2 id="confirmModalTitle">Reset printing task?</h2>
+          <button id="confirmModalClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+        <p id="confirmModalText">
+          This will reset all files in the queue (including already printed files) back to Queued.
+        </p>
+        <div class="modal-actions">
+          <button id="confirmCancelBtn" type="button">Cancel</button>
+          <button id="confirmOkBtn" type="button" class="danger">Reset all to Queued</button>
         </div>
       </div>
     </div>

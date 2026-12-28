@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 
 use crate::engine::BatchEngine;
 use crate::models::{
-    AddResult, AppSettings, BatchState, ControlCommand, FileFormat, PrintJob, ProgressEvent,
-    StartConfig,
+    AddResult, AppSettings, BatchPhase, BatchState, ControlCommand, FileFormat, JobStatus,
+    PrintJob, PrintStyle, ProgressEvent, StartConfig,
 };
 use crate::printer::PlatformBackend;
 use crate::settings;
@@ -36,6 +36,13 @@ impl AppState {
             .lock()
             .expect("batch state mutex poisoned")
             .is_running()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("batch state mutex poisoned")
+            .is_paused
     }
 
     fn send_control(&self, cmd: ControlCommand) -> Result<(), String> {
@@ -549,6 +556,131 @@ pub fn skip_cooldown(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 pub fn cancel_batch(state: State<'_, AppState>) -> Result<(), String> {
     state.send_control(ControlCommand::CancelBatch)
+}
+
+#[tauri::command]
+pub fn update_job_styles(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    updates: Vec<(String, PrintStyle)>,
+) -> Result<ProgressEvent, String> {
+    if state.is_running() && !state.is_paused() {
+        return Err("pause printing before changing print styles".to_string());
+    }
+    let snapshot = {
+        let mut guard = state.inner.lock().expect("batch state mutex poisoned");
+        let mut updated = 0usize;
+        for (job_id, style) in updates {
+            if let Some(job) = guard.jobs.iter_mut().find(|j| j.id == job_id) {
+                if job.status == JobStatus::Queued {
+                    job.print_style = style;
+                    updated += 1;
+                }
+            }
+        }
+        if updated == 0 {
+            return Err("only unprinted (queued) files can have their style changed".to_string());
+        }
+        guard.snapshot(None, None, None)
+    };
+    let _ = app.emit("batch://progress", snapshot.clone());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn reset_batch(app: AppHandle, state: State<'_, AppState>) -> Result<ProgressEvent, String> {
+    if state.is_running() {
+        if !state.is_paused() {
+            return Err("pause or cancel the batch before resetting".to_string());
+        }
+        state.send_control(ControlCommand::ResetBatch)?;
+        return Ok(state.snapshot());
+    }
+    let snapshot = {
+        let mut guard = state.inner.lock().expect("batch state mutex poisoned");
+        guard.phase = BatchPhase::Idle;
+        guard.is_paused = false;
+        for job in guard.jobs.iter_mut() {
+            job.status = JobStatus::Queued;
+            job.error = None;
+            job.warning = None;
+            job.spool_job_id = None;
+        }
+        guard.snapshot(None, None, Some("Batch reset — all files queued".to_string()))
+    };
+    let _ = app.emit("batch://progress", snapshot.clone());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn sort_jobs(
+    state: State<'_, AppState>,
+    by: String,
+    ascending: bool,
+) -> Result<ProgressEvent, String> {
+    validate_queue_mutable(&state)?;
+    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
+    let status_rank = |s: JobStatus| -> u8 {
+        match s {
+            JobStatus::Queued => 0,
+            JobStatus::Converting => 1,
+            JobStatus::Spooling => 2,
+            JobStatus::WaitingCooldown => 3,
+            JobStatus::Completed => 4,
+            JobStatus::Failed => 5,
+            JobStatus::Cancelled => 6,
+        }
+    };
+    guard.jobs.sort_by(|a, b| {
+        let ord = match by.as_str() {
+            "filename" => a
+                .file_name
+                .to_lowercase()
+                .cmp(&b.file_name.to_lowercase()),
+            "format" => a
+                .format
+                .as_str()
+                .cmp(b.format.as_str())
+                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+            "pages" => a
+                .metadata
+                .page_count
+                .unwrap_or(0)
+                .cmp(&b.metadata.page_count.unwrap_or(0))
+                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+            "size" => a
+                .metadata
+                .file_size_bytes
+                .cmp(&b.metadata.file_size_bytes)
+                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+            "status" => status_rank(a.status)
+                .cmp(&status_rank(b.status))
+                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if ascending {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+    Ok(guard.snapshot(None, None, None))
+}
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    if !url.starts_with("https://") {
+        return Err("only https URLs are allowed".to_string());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("could not open URL: {e}"))
 }
 
 // PrintBackend is needed in scope for PlatformBackend method calls above.

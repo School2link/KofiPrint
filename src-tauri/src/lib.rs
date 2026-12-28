@@ -41,6 +41,11 @@ pub fn run() {
             commands::resume_batch,
             commands::skip_cooldown,
             commands::cancel_batch,
+            commands::update_job_styles,
+            commands::reset_batch,
+            commands::sort_jobs,
+            commands::get_app_version,
+            commands::open_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KofiPrint Batch Print");

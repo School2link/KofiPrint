@@ -1,4 +1,4 @@
-﻿use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     BookletBinding, CoverPageMode, FileFormat, FileMetadata, LayoutMode, OddEven, PageSize,
-    PrintStyle,
+    PrintStyle, WatermarkPosition,
 };
 
 const LIBREOFFICE_TIMEOUT_SECS: u64 = 120;
@@ -72,8 +72,12 @@ fn needs_transform(style: &PrintStyle) -> bool {
         || style.odd_even != OddEven::All
         || style.reverse_pages
         || style.skip_repeated_pages
+        || style.remove_blank_pages
         || style.layout != LayoutMode::Normal
         || style.cover_page != CoverPageMode::None
+        || style.extra_empty_even_page
+        || style.cut_marks
+        || !style.watermark_text.trim().is_empty()
 }
 
 fn validate_pdf(path: &Path) -> AppResult<()> {
@@ -639,6 +643,164 @@ fn sheet_size_pt(
     (mb_to_pt(w_mm), mb_to_pt(h_mm))
 }
 
+fn is_blank_page(src: &LopdfDocument, page_id: ObjectId) -> bool {
+    let Ok(bytes) = src.get_page_content(page_id) else {
+        return false;
+    };
+    bytes.iter().all(|b| b.is_ascii_whitespace())
+}
+
+fn build_overlay_commands(
+    pw: f32,
+    ph: f32,
+    page_num: usize,
+    total_pages: usize,
+    filename: &str,
+    style: &PrintStyle,
+) -> (String, bool) {
+    let mut ops = String::new();
+    let mut needs_font = false;
+
+    if style.cut_marks {
+        let inset = 12.0f32;
+        let len = 10.0f32;
+        ops.push_str("q 0.5 w 0.3 G ");
+        // Bottom-left
+        ops.push_str(&format!("{inset:.2} {inset:.2} m {:.2} {inset:.2} l S ", inset + len));
+        ops.push_str(&format!("{inset:.2} {inset:.2} m {inset:.2} {:.2} l S ", inset + len));
+        // Bottom-right
+        ops.push_str(&format!("{:.2} {inset:.2} m {:.2} {inset:.2} l S ", pw - inset, pw - inset - len));
+        ops.push_str(&format!("{:.2} {inset:.2} m {:.2} {:.2} l S ", pw - inset, pw - inset, inset + len));
+        // Top-left
+        ops.push_str(&format!("{inset:.2} {:.2} m {:.2} {:.2} l S ", ph - inset, inset + len, ph - inset));
+        ops.push_str(&format!("{inset:.2} {:.2} m {inset:.2} {:.2} l S ", ph - inset, ph - inset - len));
+        // Top-right
+        ops.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S ", pw - inset, ph - inset, pw - inset - len, ph - inset));
+        ops.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S ", pw - inset, ph - inset, pw - inset, ph - inset - len));
+        ops.push_str("Q\n");
+    }
+
+    let raw_wm = style.watermark_text.trim();
+    if !raw_wm.is_empty() {
+        needs_font = true;
+        let text = raw_wm
+            .replace("{page}", &page_num.to_string())
+            .replace("{total}", &total_pages.to_string())
+            .replace("{filename}", filename);
+        let escaped = escape_pdf_text(&text);
+        let opacity = (style.watermark_opacity.clamp(10, 100) as f32) / 100.0;
+        // Map opacity to grayscale fill (0.0 = black, 0.9 = very light gray)
+        let gray = (1.0 - opacity * 0.85).clamp(0.1, 0.92);
+        let est_char_w = 0.52f32;
+        match style.watermark_position {
+            WatermarkPosition::Diagonal => {
+                let font_size = (pw.min(ph) / 10.0).clamp(24.0, 56.0);
+                let text_w = (text.chars().count() as f32) * font_size * est_char_w;
+                let angle = 0.65f32; // ~37 deg
+                let cos = angle.cos();
+                let sin = angle.sin();
+                let cx = pw / 2.0 - (text_w / 2.0) * cos;
+                let cy = ph / 2.0 - (text_w / 2.0) * sin;
+                ops.push_str(&format!(
+                    "q {gray:.2} g BT /Fwm {font_size:.1} Tf {cos:.4} {sin:.4} {nsin:.4} {cos:.4} {cx:.2} {cy:.2} Tm ({escaped}) Tj ET Q\n",
+                    nsin = -sin
+                ));
+            }
+            pos => {
+                let font_size = 11.0f32;
+                let text_w = (text.chars().count() as f32) * font_size * est_char_w;
+                let margin = 24.0f32;
+                let x = match pos {
+                    WatermarkPosition::TopLeft | WatermarkPosition::BottomLeft => margin,
+                    WatermarkPosition::TopCenter | WatermarkPosition::BottomCenter => ((pw - text_w) / 2.0).max(margin),
+                    WatermarkPosition::TopRight | WatermarkPosition::BottomRight => (pw - margin - text_w).max(margin),
+                    WatermarkPosition::Diagonal => margin,
+                };
+                let y = match pos {
+                    WatermarkPosition::TopLeft | WatermarkPosition::TopCenter | WatermarkPosition::TopRight => ph - margin - font_size,
+                    _ => margin,
+                };
+                ops.push_str(&format!(
+                    "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td ({escaped}) Tj ET Q\n"
+                ));
+            }
+        }
+    }
+
+    (ops, needs_font)
+}
+
+fn apply_overlay_to_page(doc: &mut LopdfDocument, page_id: ObjectId, overlay: &str, add_font: bool) {
+    if overlay.is_empty() {
+        return;
+    }
+    let font_id = if add_font {
+        let mut font = Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type1");
+        font.set("BaseFont", "Helvetica-Bold");
+        Some(doc.add_object(font))
+    } else {
+        None
+    };
+
+    let overlay_stream_id = doc.add_object(Stream::new(Dictionary::new(), overlay.as_bytes().to_vec()));
+    let wrap_q_id = doc.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
+    let wrap_end_id = doc.add_object(Stream::new(Dictionary::new(), b"\nQ\n".to_vec()));
+
+    let existing_contents = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Contents").ok())
+        .cloned();
+
+    let mut new_contents = vec![Object::Reference(wrap_q_id)];
+    match existing_contents {
+        Some(Object::Reference(id)) => new_contents.push(Object::Reference(id)),
+        Some(Object::Array(arr)) => new_contents.extend(arr),
+        _ => {}
+    }
+    new_contents.push(Object::Reference(wrap_end_id));
+    new_contents.push(Object::Reference(overlay_stream_id));
+
+    if let Some(fid) = font_id {
+        let res_ref = doc
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|d| d.get(b"Resources").ok())
+            .and_then(|o| o.as_reference().ok());
+        if let Some(rid) = res_ref {
+            if let Ok(Object::Dictionary(res_dict)) = doc.get_object_mut(rid) {
+                let font_ref = res_dict.get(b"Font").ok().and_then(|o| o.as_reference().ok());
+                if let Some(frid) = font_ref {
+                    if let Ok(Object::Dictionary(fdict)) = doc.get_object_mut(frid) {
+                        fdict.set("Fwm", fid);
+                    }
+                } else if let Ok(Object::Dictionary(fdict)) = res_dict.get_mut(b"Font") {
+                    fdict.set("Fwm", fid);
+                } else {
+                    let mut fdict = Dictionary::new();
+                    fdict.set("Fwm", fid);
+                    res_dict.set("Font", fdict);
+                }
+            }
+        } else {
+            let mut fdict = Dictionary::new();
+            fdict.set("Fwm", fid);
+            let mut res_dict = Dictionary::new();
+            res_dict.set("Font", fdict);
+            let rid = doc.add_object(res_dict);
+            if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
+                pdict.set("Resources", rid);
+            }
+        }
+    }
+
+    if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
+        pdict.set("Contents", Object::Array(new_contents));
+    }
+}
+
 /// Apply page selection / layout / cover transforms, producing a new PDF.
 fn transform_pdf(
     normalized: &Path,
@@ -667,14 +829,22 @@ fn transform_pdf(
         total,
     )
     .map_err(|e| fail(format!("invalid page selection: {e}")))?;
-    let selected_ids: Vec<ObjectId> = selected_numbers
+    let mut selected_ids: Vec<ObjectId> = selected_numbers
         .iter()
         .filter_map(|n| pages_map.get(n).copied())
         .collect();
 
+    if style.remove_blank_pages {
+        selected_ids.retain(|id| !is_blank_page(&src, *id));
+        if selected_ids.is_empty() {
+            return Err(fail("all pages were blank".to_string()));
+        }
+    }
+
     let first_box = selected_ids.first().and_then(|id| page_box(&src, *id));
     let (mut out_doc, out_pages_id) = new_lopdf_doc();
     let mut count = 0u32;
+    let mut content_page_ids: Vec<ObjectId> = Vec::new();
 
     // Cover page (merged once per document; perâ€‘copy covers are out of scope).
     if style.cover_page != CoverPageMode::None {
@@ -708,6 +878,7 @@ fn transform_pdf(
                 let imported = import_page_as_page(&mut out_doc, &src, *page_id, out_pages_id)
                     .map_err(|e| fail(format!("{e}")))?;
                 append_page(&mut out_doc, out_pages_id, imported, &mut count);
+                content_page_ids.push(imported);
             }
         }
         LayoutMode::NUp | LayoutMode::Booklet => {
@@ -755,7 +926,7 @@ fn transform_pdf(
             }
 
             let margin = 36.0f32;
-            let gap = 12.0f32;
+            let gap = style.page_spacing_pt.unwrap_or(12.0).clamp(0.0, 72.0);
             let slot_w = (sheet_w - 2.0 * margin - (cols as f32 - 1.0) * gap) / cols as f32;
             let slot_h = (sheet_h - 2.0 * margin - (rows as f32 - 1.0) * gap) / rows as f32;
             let mut form_counter = 0u32;
@@ -778,8 +949,10 @@ fn transform_pdf(
                     let placed_h = src_h * scale;
                     let slot_x = margin + col * (slot_w + gap);
                     let slot_top_y = sheet_h - margin - row * (slot_h + gap);
-                    let tx = slot_x + (slot_w - placed_w) / 2.0 - mb[0] * scale;
-                    let ty = slot_top_y - slot_h + (slot_h - placed_h) / 2.0 - mb[1] * scale;
+                    let frame_x = slot_x + (slot_w - placed_w) / 2.0;
+                    let frame_y = slot_top_y - slot_h + (slot_h - placed_h) / 2.0;
+                    let tx = frame_x - mb[0] * scale;
+                    let ty = frame_y - mb[1] * scale;
                     content.push_str(&format!(
                         "q {s:.4} 0 0 {s:.4} {x:.2} {y:.2} cm /{n} Do Q\n",
                         s = scale,
@@ -787,6 +960,15 @@ fn transform_pdf(
                         y = ty,
                         n = form_name
                     ));
+                    if style.draw_frame_rect {
+                        content.push_str(&format!(
+                            "q 0.5 w 0.45 G {fx:.2} {fy:.2} {fw:.2} {fh:.2} re S Q\n",
+                            fx = frame_x,
+                            fy = frame_y,
+                            fw = placed_w,
+                            fh = placed_h
+                        ));
+                    }
                 }
                 let mut resources = Dictionary::new();
                 resources.set("XObject", xobjects);
@@ -809,8 +991,33 @@ fn transform_pdf(
                 );
                 let page_id = out_doc.add_object(page);
                 append_page(&mut out_doc, out_pages_id, page_id, &mut count);
+                content_page_ids.push(page_id);
             }
         }
+    }
+
+    if style.cut_marks || !style.watermark_text.trim().is_empty() {
+        let total_content = content_page_ids.len();
+        let filename = original_input
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for (i, &pid) in content_page_ids.iter().enumerate() {
+            let (pw, ph) = page_box(&out_doc, pid)
+                .map(|b| (b[2] - b[0], b[3] - b[1]))
+                .unwrap_or_else(|| sheet_size_pt(style, page_size, first_box));
+            let (overlay, add_font) =
+                build_overlay_commands(pw, ph, i + 1, total_content, &filename, style);
+            apply_overlay_to_page(&mut out_doc, pid, &overlay, add_font);
+        }
+    }
+
+    if style.extra_empty_even_page && count % 2 != 0 {
+        let (mut sw, mut sh) = sheet_size_pt(style, page_size, first_box);
+        if style.layout != LayoutMode::Normal && sw < sh {
+            std::mem::swap(&mut sw, &mut sh);
+        }
+        make_text_page(&mut out_doc, out_pages_id, &mut count, sw, sh, &[]);
     }
 
     let stem = sanitize_stem(original_input);
@@ -1038,6 +1245,7 @@ async fn convert_docx_libreoffice(input: &Path, out_dir: &Path, index: usize) ->
 
     let profile_arg: OsString = format!("-env:UserInstallation={}", path_to_file_url(&profile)).into();
     let mut cmd = tokio::process::Command::new(&bin);
+    crate::printer::hide_console_window(&mut cmd);
     cmd.kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

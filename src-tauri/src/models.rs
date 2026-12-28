@@ -204,6 +204,23 @@ pub enum CoverPageMode {
     Filename,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkPosition {
+    #[default]
+    Diagonal,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+fn default_watermark_opacity() -> u8 {
+    35
+}
+
 /// Per‑file (or default) print style. `AsIn*`/`None` fields mean "inherit":
 /// another style layer's value, and ultimately the printer's own default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,15 +251,31 @@ pub struct PrintStyle {
     #[serde(default)]
     pub skip_repeated_pages: bool,
     #[serde(default)]
+    pub remove_blank_pages: bool,
+    #[serde(default)]
     pub layout: LayoutMode,
     #[serde(default = "default_two")]
     pub layout_cols: u32,
     #[serde(default = "default_two")]
     pub layout_rows: u32,
     #[serde(default)]
+    pub draw_frame_rect: bool,
+    #[serde(default)]
+    pub page_spacing_pt: Option<f32>,
+    #[serde(default)]
     pub booklet_binding: BookletBinding,
     #[serde(default)]
     pub cover_page: CoverPageMode,
+    #[serde(default)]
+    pub extra_empty_even_page: bool,
+    #[serde(default)]
+    pub cut_marks: bool,
+    #[serde(default)]
+    pub watermark_text: String,
+    #[serde(default)]
+    pub watermark_position: WatermarkPosition,
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: u8,
 }
 
 fn default_two() -> u32 {
@@ -264,12 +297,119 @@ impl Default for PrintStyle {
             odd_even: OddEven::All,
             reverse_pages: false,
             skip_repeated_pages: false,
+            remove_blank_pages: false,
             layout: LayoutMode::Normal,
             layout_cols: 2,
             layout_rows: 2,
+            draw_frame_rect: false,
+            page_spacing_pt: None,
             booklet_binding: BookletBinding::Left,
             cover_page: CoverPageMode::None,
+            extra_empty_even_page: false,
+            cut_marks: false,
+            watermark_text: String::new(),
+            watermark_position: WatermarkPosition::Diagonal,
+            watermark_opacity: 35,
         }
+    }
+}
+
+/// Merge a per-job `PrintStyle` over the global `default_style` so that
+/// conversion/layout transforms (N-Up, Booklet, watermark, page range, etc.)
+/// also inherit from the global default when not overridden per file.
+pub fn merge_print_style(overrides: &PrintStyle, defaults: &PrintStyle) -> PrintStyle {
+    let use_override_layout = overrides.layout != LayoutMode::Normal;
+    let has_override_wm = !overrides.watermark_text.trim().is_empty();
+    PrintStyle {
+        copies: overrides.copies.or(defaults.copies),
+        collation: if overrides.collation != Collation::AsInPrinter {
+            overrides.collation
+        } else {
+            defaults.collation
+        },
+        color: if overrides.color != ColorMode::AsInPrinter {
+            overrides.color
+        } else {
+            defaults.color
+        },
+        duplex: if overrides.duplex != DuplexMode::AsInPrinter {
+            overrides.duplex
+        } else {
+            defaults.duplex
+        },
+        paper: if overrides.paper != PaperChoice::AsInPrinter {
+            overrides.paper
+        } else {
+            defaults.paper
+        },
+        tray: overrides.tray.clone().or_else(|| defaults.tray.clone()),
+        orientation: if overrides.orientation != OrientationMode::AsInDocument {
+            overrides.orientation
+        } else {
+            defaults.orientation
+        },
+        scale: if overrides.scale != ScaleMode::AsInPrinter {
+            overrides.scale
+        } else {
+            defaults.scale
+        },
+        page_range: if !overrides.page_range.trim().is_empty() {
+            overrides.page_range.clone()
+        } else {
+            defaults.page_range.clone()
+        },
+        odd_even: if overrides.odd_even != OddEven::All {
+            overrides.odd_even
+        } else {
+            defaults.odd_even
+        },
+        reverse_pages: overrides.reverse_pages || defaults.reverse_pages,
+        skip_repeated_pages: overrides.skip_repeated_pages || defaults.skip_repeated_pages,
+        remove_blank_pages: overrides.remove_blank_pages || defaults.remove_blank_pages,
+        layout: if use_override_layout {
+            overrides.layout
+        } else {
+            defaults.layout
+        },
+        layout_cols: if use_override_layout {
+            overrides.layout_cols
+        } else {
+            defaults.layout_cols
+        },
+        layout_rows: if use_override_layout {
+            overrides.layout_rows
+        } else {
+            defaults.layout_rows
+        },
+        draw_frame_rect: overrides.draw_frame_rect || defaults.draw_frame_rect,
+        page_spacing_pt: overrides.page_spacing_pt.or(defaults.page_spacing_pt),
+        booklet_binding: if use_override_layout {
+            overrides.booklet_binding
+        } else {
+            defaults.booklet_binding
+        },
+        cover_page: if overrides.cover_page != CoverPageMode::None {
+            overrides.cover_page
+        } else {
+            defaults.cover_page
+        },
+        extra_empty_even_page: overrides.extra_empty_even_page || defaults.extra_empty_even_page,
+        cut_marks: overrides.cut_marks || defaults.cut_marks,
+        watermark_text: if has_override_wm {
+            overrides.watermark_text.clone()
+        } else {
+            defaults.watermark_text.clone()
+        },
+        watermark_position: if has_override_wm {
+            overrides.watermark_position
+        } else {
+            defaults.watermark_position
+        },
+        watermark_opacity: if has_override_wm {
+            overrides.watermark_opacity
+        } else {
+            defaults.watermark_opacity
+        },
     }
 }
 
@@ -348,6 +488,10 @@ impl Default for PostProcessingSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted application settings (the Settings dialog writes these).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -359,6 +503,10 @@ pub struct AppSettings {
     pub recursive_folders: bool,
     #[serde(default)]
     pub report_page: bool,
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
+    #[serde(default)]
+    pub remove_printed_items: bool,
     #[serde(default)]
     pub post_processing: PostProcessingSettings,
 }
@@ -376,6 +524,8 @@ impl Default for AppSettings {
             last_printer: None,
             recursive_folders: false,
             report_page: false,
+            check_for_updates: true,
+            remove_printed_items: false,
             post_processing: PostProcessingSettings::default(),
         }
     }
@@ -475,6 +625,8 @@ pub struct StartConfig {
     #[serde(default)]
     pub report_page: bool,
     #[serde(default)]
+    pub remove_printed_items: bool,
+    #[serde(default)]
     pub post_processing: PostProcessingSettings,
     /// (job_id, delay) pairs from the per-row inputs; `None` delay = inherit.
     #[serde(default)]
@@ -549,6 +701,7 @@ pub enum ControlCommand {
     Resume,
     SkipCooldown,
     CancelBatch,
+    ResetBatch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

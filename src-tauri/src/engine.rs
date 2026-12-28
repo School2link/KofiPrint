@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use crate::converter;
 use crate::error::AppResult;
 use crate::models::{
-    resolve_print_style, BatchPhase, BatchState, ControlCommand, JobStatus, PostAction, PrintJob,
-    ProgressEvent, StartConfig,
+    merge_print_style, resolve_print_style, BatchPhase, BatchState, ControlCommand, JobStatus,
+    PostAction, PrintJob, ProgressEvent, StartConfig,
 };
 use crate::printer::PrintBackend;
 
@@ -36,6 +36,7 @@ pub struct BatchEngine<B: PrintBackend> {
     on_event: EventSink,
     paused: bool,
     cancel_requested: bool,
+    reset_requested: bool,
     skip_requested: bool,
 }
 
@@ -54,6 +55,7 @@ impl<B: PrintBackend> BatchEngine<B> {
             on_event,
             paused: false,
             cancel_requested: false,
+            reset_requested: false,
             skip_requested: false,
         }
     }
@@ -137,6 +139,10 @@ impl<B: PrintBackend> BatchEngine<B> {
             ControlCommand::CancelBatch => {
                 self.cancel_requested = true;
             }
+            ControlCommand::ResetBatch => {
+                self.reset_requested = true;
+                self.cancel_requested = true;
+            }
         }
     }
 
@@ -155,6 +161,11 @@ impl<B: PrintBackend> BatchEngine<B> {
                 ctrl = self.control_rx.recv(), if self.control_open => {
                     match ctrl {
                         Some(ControlCommand::CancelBatch) => {
+                            self.cancel_requested = true;
+                            return StepOutcome::Cancelled;
+                        }
+                        Some(ControlCommand::ResetBatch) => {
+                            self.reset_requested = true;
                             self.cancel_requested = true;
                             return StepOutcome::Cancelled;
                         }
@@ -181,6 +192,10 @@ impl<B: PrintBackend> BatchEngine<B> {
                     self.skip_requested = true;
                 }
                 Some(ControlCommand::CancelBatch) => {
+                    self.cancel_requested = true;
+                }
+                Some(ControlCommand::ResetBatch) => {
+                    self.reset_requested = true;
                     self.cancel_requested = true;
                 }
                 None => {
@@ -215,6 +230,11 @@ impl<B: PrintBackend> BatchEngine<B> {
                             self.cancel_requested = true;
                             return true;
                         }
+                        Some(ControlCommand::ResetBatch) => {
+                            self.reset_requested = true;
+                            self.cancel_requested = true;
+                            return true;
+                        }
                         Some(ControlCommand::Pause) => {
                             self.paused = true;
                             self.sync_paused();
@@ -229,6 +249,11 @@ impl<B: PrintBackend> BatchEngine<B> {
                                     }
                                     Some(ControlCommand::SkipCooldown) => return false,
                                     Some(ControlCommand::CancelBatch) => {
+                                        self.cancel_requested = true;
+                                        return true;
+                                    }
+                                    Some(ControlCommand::ResetBatch) => {
+                                        self.reset_requested = true;
                                         self.cancel_requested = true;
                                         return true;
                                     }
@@ -382,6 +407,7 @@ impl<B: PrintBackend> BatchEngine<B> {
         });
         self.paused = false;
         self.cancel_requested = false;
+        self.reset_requested = false;
         self.skip_requested = false;
         self.emit(None, None, Some("Batch started".to_string()));
 
@@ -400,8 +426,8 @@ impl<B: PrintBackend> BatchEngine<B> {
             let Some(job) = self.get_job(job_id) else {
                 continue;
             };
-            let effective_style = job.print_style.clone();
-            let resolved_style = resolve_print_style(&effective_style, &config.default_style);
+            let effective_style = merge_print_style(&job.print_style, &config.default_style);
+            let resolved_style = resolve_print_style(&job.print_style, &config.default_style);
             let is_last = index + 1 == job_ids.len();
 
             // --- Converting -------------------------------------------------
@@ -527,7 +553,7 @@ impl<B: PrintBackend> BatchEngine<B> {
             );
         }
 
-        if cancelled {
+        if cancelled && !self.reset_requested {
             self.mark_remaining_cancelled();
         }
 
@@ -602,6 +628,27 @@ impl<B: PrintBackend> BatchEngine<B> {
         }
 
         self.paused = false;
+        if self.reset_requested {
+            self.with_state(|s| {
+                s.is_paused = false;
+                s.phase = BatchPhase::Idle;
+                for job in s.jobs.iter_mut() {
+                    job.status = JobStatus::Queued;
+                    job.error = None;
+                    job.warning = None;
+                    job.spool_job_id = None;
+                }
+            });
+            self.emit(None, None, Some("Batch reset — all files queued".to_string()));
+            return Ok(());
+        }
+
+        if config.remove_printed_items && !cancelled {
+            self.with_state(|s| {
+                s.jobs.retain(|j| j.status != JobStatus::Completed);
+            });
+        }
+
         self.with_state(|s| {
             s.is_paused = false;
             s.phase = if cancelled {

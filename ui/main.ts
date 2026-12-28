@@ -32,6 +32,14 @@ type OddEven = "all" | "odd" | "even";
 type LayoutMode = "normal" | "n_up" | "booklet";
 type BookletBinding = "left" | "right";
 type CoverPageMode = "none" | "blank" | "filename";
+type WatermarkPosition =
+  | "diagonal"
+  | "top_left"
+  | "top_center"
+  | "top_right"
+  | "bottom_left"
+  | "bottom_center"
+  | "bottom_right";
 type PostAction = "none" | "copy" | "move" | "delete";
 
 interface PrintStyle {
@@ -47,11 +55,19 @@ interface PrintStyle {
   odd_even: OddEven;
   reverse_pages: boolean;
   skip_repeated_pages: boolean;
+  remove_blank_pages: boolean;
   layout: LayoutMode;
   layout_cols: number;
   layout_rows: number;
+  draw_frame_rect: boolean;
+  page_spacing_pt: number | null;
   booklet_binding: BookletBinding;
   cover_page: CoverPageMode;
+  extra_empty_even_page: boolean;
+  cut_marks: boolean;
+  watermark_text: string;
+  watermark_position: WatermarkPosition;
+  watermark_opacity: number;
 }
 
 interface PostProcessingSettings {
@@ -75,6 +91,8 @@ interface AppSettings {
   last_printer: string | null;
   recursive_folders: boolean;
   report_page: boolean;
+  check_for_updates: boolean;
+  remove_printed_items: boolean;
   post_processing: PostProcessingSettings;
 }
 
@@ -167,7 +185,16 @@ const startBtn = $<HTMLButtonElement>("startBtn");
 const pauseBtn = $<HTMLButtonElement>("pauseBtn");
 const skipBtn = $<HTMLButtonElement>("skipBtn");
 const cancelBtn = $<HTMLButtonElement>("cancelBtn");
+const resetBtn = $<HTMLButtonElement>("resetBtn");
 const exportReportBtn = $<HTMLButtonElement>("exportReportBtn");
+const updateBanner = $<HTMLDivElement>("updateBanner");
+const updateText = $<HTMLSpanElement>("updateText");
+const updateOpenBtn = $<HTMLButtonElement>("updateOpenBtn");
+const updateDismissBtn = $<HTMLButtonElement>("updateDismissBtn");
+const confirmModal = $<HTMLDivElement>("confirmModal");
+const confirmModalClose = $<HTMLButtonElement>("confirmModalClose");
+const confirmCancelBtn = $<HTMLButtonElement>("confirmCancelBtn");
+const confirmOkBtn = $<HTMLButtonElement>("confirmOkBtn");
 const progressTrack = $<HTMLDivElement>("progressTrack");
 const progressFill = $<HTMLDivElement>("progressFill");
 const progressText = $<HTMLParagraphElement>("progressText");
@@ -189,6 +216,10 @@ const setTimeoutInput = $<HTMLInputElement>("setTimeout");
 const setContinue = $<HTMLInputElement>("setContinue");
 const setRecursive = $<HTMLInputElement>("setRecursive");
 const setReport = $<HTMLInputElement>("setReport");
+const setRemovePrinted = $<HTMLInputElement>("setRemovePrinted");
+const setCheckUpdates = $<HTMLInputElement>("setCheckUpdates");
+const checkUpdatesBtn = $<HTMLButtonElement>("checkUpdatesBtn");
+const appVersionLabel = $<HTMLSpanElement>("appVersionLabel");
 const setPostSuccess = $<HTMLSelectElement>("setPostSuccess");
 const setPostFailure = $<HTMLSelectElement>("setPostFailure");
 const setPostTarget = $<HTMLInputElement>("setPostTarget");
@@ -212,6 +243,9 @@ let editorJobIds: string[] = [];
 let editorForm: StyleForm | null = null;
 let settingsForm: StyleForm | null = null;
 let modalSettings: AppSettings = defaultSettings();
+let sortBy: string | null = null;
+let sortAscending = true;
+let latestReleaseUrl: string | null = null;
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -229,11 +263,19 @@ function defaultStyle(): PrintStyle {
     odd_even: "all",
     reverse_pages: false,
     skip_repeated_pages: false,
+    remove_blank_pages: false,
     layout: "normal",
     layout_cols: 2,
     layout_rows: 2,
+    draw_frame_rect: false,
+    page_spacing_pt: null,
     booklet_binding: "left",
     cover_page: "none",
+    extra_empty_even_page: false,
+    cut_marks: false,
+    watermark_text: "",
+    watermark_position: "diagonal",
+    watermark_opacity: 35,
   };
 }
 
@@ -250,6 +292,8 @@ function defaultSettings(): AppSettings {
     last_printer: null,
     recursive_folders: false,
     report_page: false,
+    check_for_updates: true,
+    remove_printed_items: false,
     post_processing: {
       success: "none",
       failure: "none",
@@ -368,11 +412,21 @@ function summarizeStyle(style: PrintStyle, fallback: PrintStyle): string {
   if (scale !== "as_in_printer") tokens.push(SCALE_LABELS[scale] ?? scale);
   if (style.page_range.trim()) tokens.push(`pp. ${style.page_range.trim()}`);
   if (style.odd_even !== "all") tokens.push(style.odd_even === "odd" ? "Odd pages" : "Even pages");
-  if (style.reverse_pages) tokens.push("Reverse order");
-  if (style.layout === "booklet") tokens.push("Booklet");
-  else if (style.layout === "n_up") tokens.push(`${style.layout_cols}×${style.layout_rows} per sheet`);
-  if (style.cover_page === "blank") tokens.push("Blank cover");
-  else if (style.cover_page === "filename") tokens.push("Filename cover");
+  if (style.reverse_pages || fallback.reverse_pages) tokens.push("Reverse order");
+  if (style.remove_blank_pages || fallback.remove_blank_pages) tokens.push("Skip blank pages");
+  const effLayout = style.layout !== "normal" ? style.layout : fallback.layout;
+  const effCols = style.layout !== "normal" ? style.layout_cols : fallback.layout_cols;
+  const effRows = style.layout !== "normal" ? style.layout_rows : fallback.layout_rows;
+  if (effLayout === "booklet") tokens.push("Booklet");
+  else if (effLayout === "n_up") tokens.push(`${effCols}×${effRows} per sheet`);
+  if (style.draw_frame_rect || fallback.draw_frame_rect) tokens.push("Page border");
+  if (style.extra_empty_even_page || fallback.extra_empty_even_page) tokens.push("Even duplex pad");
+  if (style.cut_marks || fallback.cut_marks) tokens.push("Cut marks");
+  const effWm = style.watermark_text.trim() || fallback.watermark_text.trim();
+  if (effWm) tokens.push(`Watermark: "${effWm}"`);
+  const effCover = style.cover_page !== "none" ? style.cover_page : fallback.cover_page;
+  if (effCover === "blank") tokens.push("Blank cover");
+  else if (effCover === "filename") tokens.push("Filename cover");
   return tokens.length > 0 ? tokens.join(" · ") : "Default style";
 }
 
@@ -565,6 +619,9 @@ function createStyleForm(
   );
   const reverseCb = makeCheckbox("Reverse page order", initial.reverse_pages);
   const skipRepeatedCb = makeCheckbox("Skip repeated pages", initial.skip_repeated_pages);
+  const removeBlankCb = makeCheckbox("Skip blank pages", initial.remove_blank_pages);
+  const extraEvenCb = makeCheckbox("Pad odd pages for duplex", initial.extra_empty_even_page);
+  const cutMarksCb = makeCheckbox("Print corner cut marks", initial.cut_marks);
   const layoutSel = makeSelect(
     "Layout",
     [
@@ -587,6 +644,24 @@ function createStyleForm(
     wrap.append(span, control);
     parent.appendChild(wrap);
   };
+  const presetSel = document.createElement("select");
+  for (const [v, t] of [
+    ["custom", "Custom grid"],
+    ["2x1", "2 pages per sheet (2×1)"],
+    ["2x2", "4 pages per sheet (2×2)"],
+    ["3x2", "6 pages per sheet (3×2)"],
+    ["3x3", "9 pages per sheet (3×3)"],
+    ["4x4", "16 pages per sheet (4×4)"],
+  ] as Array<[string, string]>) {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = t;
+    presetSel.appendChild(opt);
+  }
+  const initialPreset = `${initial.layout_cols}x${initial.layout_rows}`;
+  presetSel.value = ["2x1", "2x2", "3x2", "3x3", "4x4"].includes(initialPreset) ? initialPreset : "custom";
+  subField(layoutWrap, "N-Up preset", presetSel);
+
   const colsInput = document.createElement("input");
   colsInput.type = "number";
   colsInput.min = "1";
@@ -599,6 +674,41 @@ function createStyleForm(
   rowsInput.max = "8";
   rowsInput.value = String(initial.layout_rows);
   subField(layoutWrap, "Pages down", rowsInput);
+  presetSel.addEventListener("change", () => {
+    if (presetSel.value !== "custom") {
+      const [c, r] = presetSel.value.split("x");
+      colsInput.value = c;
+      rowsInput.value = r;
+      onChange();
+    }
+  });
+  const syncPreset = (): void => {
+    const key = `${colsInput.value}x${rowsInput.value}`;
+    presetSel.value = ["2x1", "2x2", "3x2", "3x3", "4x4"].includes(key) ? key : "custom";
+  };
+  colsInput.addEventListener("input", syncPreset);
+  rowsInput.addEventListener("input", syncPreset);
+
+  const spacingInput = document.createElement("input");
+  spacingInput.type = "number";
+  spacingInput.min = "0";
+  spacingInput.max = "72";
+  spacingInput.placeholder = "12";
+  spacingInput.value = initial.page_spacing_pt !== null ? String(initial.page_spacing_pt) : "";
+  subField(layoutWrap, "Page spacing (pt)", spacingInput);
+
+  const frameRectCb = document.createElement("input");
+  frameRectCb.type = "checkbox";
+  frameRectCb.checked = initial.draw_frame_rect;
+  {
+    const wrap = document.createElement("label");
+    wrap.className = "field checkbox inline";
+    const span = document.createElement("span");
+    span.textContent = "Draw border around pages";
+    wrap.append(frameRectCb, span);
+    layoutWrap.appendChild(wrap);
+  }
+
   const bindingSel = document.createElement("select");
   for (const [v, t] of [
     ["left", "Left binding"],
@@ -621,9 +731,35 @@ function createStyleForm(
     ],
     initial.cover_page,
   );
+  const watermarkInput = makeText(
+    "Watermark / stamp",
+    initial.watermark_text,
+    "Optional (e.g. DRAFT or {page}/{total})",
+  );
+  const watermarkPosSel = makeSelect(
+    "Watermark position",
+    [
+      ["diagonal", "Center diagonal"],
+      ["top_left", "Top left"],
+      ["top_center", "Top center"],
+      ["top_right", "Top right"],
+      ["bottom_left", "Bottom left"],
+      ["bottom_center", "Bottom center"],
+      ["bottom_right", "Bottom right"],
+    ],
+    initial.watermark_position,
+  );
+  const watermarkOpacityInput = makeNumber(
+    "Watermark opacity (%)",
+    String(initial.watermark_opacity ?? 35),
+    "35",
+    "10",
+  );
+  watermarkOpacityInput.max = "100";
 
   const updateLayoutVisibility = (): void => {
     layoutWrap.hidden = layoutSel.value !== "n_up" && layoutSel.value !== "booklet";
+    presetSel.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     colsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     rowsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     bindingSel.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value !== "booklet");
@@ -700,6 +836,13 @@ function createStyleForm(
     const copies = copiesRaw === "" ? null : Math.max(1, Number.parseInt(copiesRaw, 10) || 1);
     const cols = Math.min(8, Math.max(1, Number.parseInt(colsInput.value, 10) || 2));
     const rows = Math.min(8, Math.max(1, Number.parseInt(rowsInput.value, 10) || 2));
+    const spacingRaw = spacingInput.value.trim();
+    const page_spacing_pt =
+      spacingRaw === "" ? null : Math.min(72, Math.max(0, Number.parseFloat(spacingRaw) || 12));
+    const watermark_opacity = Math.min(
+      100,
+      Math.max(10, Number.parseInt(watermarkOpacityInput.value, 10) || 35),
+    );
     return {
       copies,
       collation: collationSel.value as Collation,
@@ -713,11 +856,19 @@ function createStyleForm(
       odd_even: oddEvenSel.value as OddEven,
       reverse_pages: reverseCb.checked,
       skip_repeated_pages: skipRepeatedCb.checked,
+      remove_blank_pages: removeBlankCb.checked,
       layout: layoutSel.value as LayoutMode,
       layout_cols: cols,
       layout_rows: rows,
+      draw_frame_rect: frameRectCb.checked,
+      page_spacing_pt,
       booklet_binding: bindingSel.value as BookletBinding,
       cover_page: coverSel.value as CoverPageMode,
+      extra_empty_even_page: extraEvenCb.checked,
+      cut_marks: cutMarksCb.checked,
+      watermark_text: watermarkInput.value,
+      watermark_position: watermarkPosSel.value as WatermarkPosition,
+      watermark_opacity,
     };
   };
 
@@ -811,6 +962,8 @@ function populateSettingsModal(): void {
   setContinue.checked = modalSettings.timing.continue_on_error;
   setRecursive.checked = modalSettings.recursive_folders;
   setReport.checked = modalSettings.report_page;
+  setRemovePrinted.checked = modalSettings.remove_printed_items;
+  setCheckUpdates.checked = modalSettings.check_for_updates;
   setPostSuccess.value = modalSettings.post_processing.success;
   setPostFailure.value = modalSettings.post_processing.failure;
   setPostTarget.value = modalSettings.post_processing.target_dir ?? "";
@@ -826,6 +979,8 @@ function gatherModalSettings(): AppSettings {
   gathered.timing.continue_on_error = setContinue.checked;
   gathered.recursive_folders = setRecursive.checked;
   gathered.report_page = setReport.checked;
+  gathered.remove_printed_items = setRemovePrinted.checked;
+  gathered.check_for_updates = setCheckUpdates.checked;
   gathered.post_processing = {
     success: setPostSuccess.value as PostAction,
     failure: setPostFailure.value as PostAction,
@@ -893,6 +1048,7 @@ function render(next: ProgressEvent): void {
   pauseBtn.textContent = next.is_paused ? "Resume" : "Pause";
   skipBtn.disabled = !running || next.remaining_cooldown_secs === null;
   cancelBtn.disabled = !running;
+  resetBtn.disabled = next.total === 0 || (running && !next.is_paused);
   exportReportBtn.disabled = running || next.total === 0;
 
   printerSelect.disabled = running;
@@ -930,10 +1086,13 @@ function render(next: ProgressEvent): void {
 
 function refreshSelectionUI(): void {
   const running = snapshot?.phase === "running";
+  const paused = Boolean(running && snapshot?.is_paused);
   const count = selectedIds.size;
+  const hasSelectedQueued =
+    snapshot?.jobs.some((j) => selectedIds.has(j.id) && j.status === "queued") ?? false;
   bulkBar.hidden = count === 0;
   bulkText.textContent = `${count} selected`;
-  bulkStyleBtn.disabled = running || count === 0;
+  bulkStyleBtn.disabled = count === 0 || (running && !(paused && hasSelectedQueued));
   bulkMoveUpBtn.disabled = running || count === 0;
   bulkMoveDownBtn.disabled = running || count === 0;
   bulkRemoveBtn.disabled = running || count === 0;
@@ -981,10 +1140,12 @@ async function openJob(id: string): Promise<void> {
 
 function renderQueue(state: ProgressEvent): void {
   const running = state.phase === "running";
+  const paused = running && state.is_paused;
   queueBody.replaceChildren();
   queueEmptyEl.hidden = state.jobs.length > 0;
 
   state.jobs.forEach((job, index) => {
+    const canEditStyle = !running || (paused && job.status === "queued");
     const row = document.createElement("tr");
     row.dataset.jobId = job.id;
     row.addEventListener("click", (evt) => {
@@ -998,7 +1159,7 @@ function renderQueue(state: ProgressEvent): void {
     box.type = "checkbox";
     box.className = "row-select";
     box.checked = selectedIds.has(job.id);
-    box.disabled = running;
+    box.disabled = !canEditStyle;
     box.setAttribute("aria-label", `Select ${job.file_name}`);
     box.addEventListener("change", () => {
       if (box.checked) selectedIds.add(job.id);
@@ -1122,7 +1283,7 @@ function renderQueue(state: ProgressEvent): void {
     };
     actions.append(
       mkBtn("Open", `Open ${job.file_name} with the default app`, false, () => void openJob(job.id)),
-      mkBtn("Style…", `Print style for ${job.file_name}`, running, () => openStyleEditor([job.id])),
+      mkBtn("Style…", `Print style for ${job.file_name}`, !canEditStyle, () => openStyleEditor([job.id])),
       mkBtn("Up", `Move ${job.file_name} up`, running || index === 0, () => void moveJob(job.id, "up")),
       mkBtn("Down", `Move ${job.file_name} down`, running || index === state.jobs.length - 1, () => void moveJob(job.id, "down")),
       mkBtn("Remove", `Remove ${job.file_name}`, running, () => void removeJob(job.id), true),
@@ -1384,6 +1545,7 @@ async function startBatch(): Promise<void> {
           copies: Math.max(1, parseNonNegativeInt(copiesInput, 1)),
         },
         report_page: settings.report_page,
+        remove_printed_items: settings.remove_printed_items,
         post_processing: settings.post_processing,
         per_job_delays: perJobDelays,
         per_job_styles: Array.from(styleOverrides.entries()),
@@ -1403,6 +1565,86 @@ async function sendControl(command: "pause_batch" | "resume_batch" | "skip_coold
     await invoke(command);
   } catch (err) {
     showNotice(errorMessage(err));
+  }
+}
+
+function updateSortIndicators(): void {
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".sort-btn"))) {
+    const key = btn.dataset.sort ?? "";
+    const active = key === sortBy;
+    btn.classList.toggle("active", active);
+    const base = key.charAt(0).toUpperCase() + key.slice(1);
+    btn.textContent = active ? `${base} ${sortAscending ? "▲" : "▼"}` : base;
+  }
+  for (const hdr of Array.from(document.querySelectorAll<HTMLButtonElement>(".sort-header"))) {
+    const ind = hdr.querySelector<HTMLSpanElement>(".sort-ind");
+    if (!ind) continue;
+    ind.textContent = hdr.dataset.sort === sortBy ? (sortAscending ? "▲" : "▼") : "";
+  }
+}
+
+async function sortQueue(by: string): Promise<void> {
+  if (snapshot?.phase === "running") {
+    showNotice("Pause or finish the batch before sorting the queue.");
+    return;
+  }
+  if (sortBy === by) {
+    sortAscending = !sortAscending;
+  } else {
+    sortBy = by;
+    sortAscending = true;
+  }
+  updateSortIndicators();
+  try {
+    render(await invoke<ProgressEvent>("sort_jobs", { by, ascending: sortAscending }));
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+function isNewerVersion(latest: string, current: string): boolean {
+  const parse = (v: string): number[] =>
+    v
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const a = parse(latest);
+  const b = parse(current);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av > bv) return true;
+    if (av < bv) return false;
+  }
+  return false;
+}
+
+async function checkForUpdates(manual: boolean): Promise<void> {
+  try {
+    const current = await invoke<string>("get_app_version");
+    appVersionLabel.textContent = `Current: v${current}`;
+    const res = await fetch("https://api.github.com/repos/School2link/KofiPrint/releases/latest", {
+      headers: { Accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) {
+      if (manual) showNotice(`Could not check for updates (HTTP ${res.status}).`);
+      return;
+    }
+    const data = (await res.json()) as { tag_name?: string; html_url?: string };
+    const latest = (data.tag_name ?? "").trim();
+    const url = data.html_url ?? "https://github.com/School2link/KofiPrint/releases";
+    if (latest && isNewerVersion(latest, current)) {
+      latestReleaseUrl = url;
+      updateText.textContent = `Update available: KofiPrint ${latest} (you are on v${current})`;
+      updateBanner.hidden = false;
+      if (manual) showNotice(`New version ${latest} is available!`);
+    } else if (manual) {
+      showNotice(`You are up to date (v${current}).`);
+    }
+  } catch (err) {
+    if (manual) showNotice(`Could not check for updates: ${errorMessage(err)}`);
   }
 }
 
@@ -1456,7 +1698,44 @@ async function init(): Promise<void> {
   });
   skipBtn.addEventListener("click", () => void sendControl("skip_cooldown"));
   cancelBtn.addEventListener("click", () => void sendControl("cancel_batch"));
+  resetBtn.addEventListener("click", () => {
+    confirmModal.hidden = false;
+  });
+  confirmModalClose.addEventListener("click", () => {
+    confirmModal.hidden = true;
+  });
+  confirmCancelBtn.addEventListener("click", () => {
+    confirmModal.hidden = true;
+  });
+  confirmOkBtn.addEventListener("click", () => {
+    confirmModal.hidden = true;
+    void (async () => {
+      try {
+        render(await invoke<ProgressEvent>("reset_batch"));
+        showNotice("All files in the queue have been reset to Queued.");
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
   exportReportBtn.addEventListener("click", () => void exportReport());
+
+  for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".sort-btn, .sort-header"))) {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.sort;
+      if (key) void sortQueue(key);
+    });
+  }
+
+  updateOpenBtn.addEventListener("click", () => {
+    if (latestReleaseUrl) {
+      void invoke("open_url", { url: latestReleaseUrl }).catch((err) => showNotice(errorMessage(err)));
+    }
+  });
+  updateDismissBtn.addEventListener("click", () => {
+    updateBanner.hidden = true;
+  });
+  checkUpdatesBtn.addEventListener("click", () => void checkForUpdates(true));
 
   bulkStyleBtn.addEventListener("click", () => openStyleEditor(Array.from(selectedIds)));
   bulkMoveUpBtn.addEventListener("click", () => void moveSelected("up"));
@@ -1473,7 +1752,17 @@ async function init(): Promise<void> {
   styleSaveBtn.addEventListener("click", () => {
     if (editorForm) {
       const style = editorForm.read();
-      for (const id of editorJobIds) styleOverrides.set(id, clone(style));
+      const targetIds =
+        snapshot?.phase === "running" && snapshot.is_paused
+          ? editorJobIds.filter((id) => snapshot?.jobs.find((j) => j.id === id)?.status === "queued")
+          : editorJobIds;
+      for (const id of targetIds) styleOverrides.set(id, clone(style));
+      if (snapshot?.phase === "running" && snapshot.is_paused && targetIds.length > 0) {
+        const updates: Array<[string, PrintStyle]> = targetIds.map((id) => [id, clone(style)]);
+        void invoke<ProgressEvent>("update_job_styles", { updates })
+          .then((next) => render(next))
+          .catch((err) => showNotice(errorMessage(err)));
+      }
     }
     closeStyleEditor();
     if (snapshot) render(snapshot);
@@ -1564,6 +1853,14 @@ async function init(): Promise<void> {
 
   void loadWarnings();
   void refreshPrinters();
+  void invoke<string>("get_app_version")
+    .then((v) => {
+      appVersionLabel.textContent = `Current: v${v}`;
+    })
+    .catch(() => undefined);
+  if (settings.check_for_updates) {
+    void checkForUpdates(false);
+  }
 }
 
 void init();

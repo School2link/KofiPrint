@@ -92,6 +92,17 @@ pub trait PrintBackend: Send + Sync {
     }
 }
 
+/// Prevent console windows (e.g. PowerShell, SumatraPDF, LibreOffice) from
+/// flashing open on Windows when spawned from the GUI process.
+#[cfg(target_os = "windows")]
+pub fn hide_console_window(cmd: &mut tokio::process::Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_console_window(_cmd: &mut tokio::process::Command) {}
+
 /// Run a command, capturing output; non-zero exit becomes a context-rich error.
 pub async fn run_capture(
     program: &str,
@@ -99,6 +110,7 @@ pub async fn run_capture(
     envs: &[(&str, &str)],
 ) -> AppResult<std::process::Output> {
     let mut cmd = tokio::process::Command::new(program);
+    hide_console_window(&mut cmd);
     cmd.kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

@@ -269,6 +269,7 @@ impl PrintBackend for WindowsBackend {
         let mut warning: Option<String> = None;
         if let Some(sumatra) = find_sumatra_pdf() {
             let mut cmd = tokio::process::Command::new(&sumatra);
+            super::hide_console_window(&mut cmd);
             cmd.kill_on_drop(true)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
