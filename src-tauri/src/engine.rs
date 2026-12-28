@@ -815,6 +815,7 @@ mod tests {
             page_size: PageSize::A4,
             default_style: crate::models::PrintStyle::default(),
             report_page: false,
+            remove_printed_items: false,
             post_processing: crate::models::PostProcessingSettings::default(),
             per_job_delays: Vec::new(),
             per_job_styles: Vec::new(),
