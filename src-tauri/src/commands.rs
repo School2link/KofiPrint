@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -8,55 +8,236 @@ use tokio::sync::mpsc;
 use crate::engine::BatchEngine;
 use crate::models::{
     AddResult, AppSettings, BatchPhase, BatchState, ControlCommand, FileFormat, JobStatus,
-    PrintJob, PrintStyle, ProgressEvent, StartConfig,
+    MultiPrinterMode, PageSize, PostProcessingSettings, PrintJob, PrintStyle, ProfileData,
+    ProfileSummary, ProfilesStore, ProgressEvent, StartConfig, TimingConfig,
 };
 use crate::printer::PlatformBackend;
+use crate::profiles;
 use crate::settings;
 
+pub struct ProfileEntry {
+    pub data: ProfileData,
+    pub batch: Arc<Mutex<BatchState>>,
+    pub control_tx: Option<mpsc::UnboundedSender<ControlCommand>>,
+}
+
+impl ProfileEntry {
+    fn from_data(mut data: ProfileData) -> Self {
+        let jobs = std::mem::take(&mut data.jobs);
+        let batch = BatchState {
+            profile_id: data.id.clone(),
+            jobs,
+            phase: BatchPhase::Idle,
+            is_paused: false,
+        };
+        ProfileEntry {
+            data,
+            batch: Arc::new(Mutex::new(batch)),
+            control_tx: None,
+        }
+    }
+
+    fn to_data(&self) -> ProfileData {
+        let guard = self.batch.lock().expect("batch state mutex poisoned");
+        let mut d = self.data.clone();
+        d.jobs = guard.jobs.clone();
+        d
+    }
+
+    fn to_summary(&self) -> ProfileSummary {
+        let guard = self.batch.lock().expect("batch state mutex poisoned");
+        ProfileSummary {
+            id: self.data.id.clone(),
+            name: self.data.name.clone(),
+            printer: self.data.printer.clone(),
+            priority_order: self.data.priority_order,
+            phase: guard.phase,
+            is_paused: guard.is_paused,
+            queued_count: guard
+                .jobs
+                .iter()
+                .filter(|j| j.status == JobStatus::Queued)
+                .count(),
+            completed_count: guard
+                .jobs
+                .iter()
+                .filter(|j| j.status == JobStatus::Completed)
+                .count(),
+            total_count: guard.jobs.len(),
+            default_style: self.data.default_style.clone(),
+            timing: self.data.timing.clone(),
+            recursive_folders: self.data.recursive_folders,
+            report_page: self.data.report_page,
+            remove_printed_items: self.data.remove_printed_items,
+            post_processing: self.data.post_processing.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProfilesOverview {
+    pub profiles: Vec<ProfileSummary>,
+    pub active_profile_id: String,
+    pub multi_printer_mode: MultiPrinterMode,
+}
+
 pub struct AppState {
-    pub inner: Arc<Mutex<BatchState>>,
-    control_tx: Arc<Mutex<Option<mpsc::UnboundedSender<ControlCommand>>>>,
+    pub profiles: Arc<Mutex<Vec<ProfileEntry>>>,
+    pub active_profile_id: Arc<Mutex<String>>,
+    pub multi_printer_mode: Arc<Mutex<MultiPrinterMode>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        let def = profiles::default_profile_from_settings(&AppSettings::default());
+        let def_id = def.id.clone();
         AppState {
-            inner: Arc::new(Mutex::new(BatchState::default())),
-            control_tx: Arc::new(Mutex::new(None)),
+            profiles: Arc::new(Mutex::new(vec![ProfileEntry::from_data(def)])),
+            active_profile_id: Arc::new(Mutex::new(def_id)),
+            multi_printer_mode: Arc::new(Mutex::new(MultiPrinterMode::Parallel)),
         }
     }
 
+    pub fn load_from_disk(&self, app: &AppHandle) {
+        let fallback = settings::settings_path(app)
+            .map(|p| settings::load_settings(&p))
+            .unwrap_or_default();
+        let Ok(path) = profiles::profiles_path(app) else {
+            return;
+        };
+        let store = profiles::load_profiles_store(&path, &fallback);
+        let mut entries: Vec<ProfileEntry> = store
+            .profiles
+            .into_iter()
+            .map(ProfileEntry::from_data)
+            .collect();
+        entries.sort_by_key(|e| e.data.priority_order);
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.data.priority_order = i;
+        }
+        *self.profiles.lock().expect("profiles mutex poisoned") = entries;
+        *self
+            .active_profile_id
+            .lock()
+            .expect("active profile mutex poisoned") = store.active_profile_id;
+        *self
+            .multi_printer_mode
+            .lock()
+            .expect("multi_printer_mode mutex poisoned") = store.multi_printer_mode;
+    }
+
+    pub fn persist(&self, app: &AppHandle) {
+        persist_store(
+            app,
+            &self.profiles,
+            &self.active_profile_id,
+            &self.multi_printer_mode,
+        );
+    }
+
+    fn active_id(&self) -> String {
+        self.active_profile_id
+            .lock()
+            .expect("active profile mutex poisoned")
+            .clone()
+    }
+
+    fn active_batch(&self) -> Arc<Mutex<BatchState>> {
+        let id = self.active_id();
+        let guard = self.profiles.lock().expect("profiles mutex poisoned");
+        guard
+            .iter()
+            .find(|p| p.data.id == id)
+            .unwrap_or(&guard[0])
+            .batch
+            .clone()
+    }
+
     pub fn snapshot(&self) -> ProgressEvent {
-        let guard = self.inner.lock().expect("batch state mutex poisoned");
+        let batch = self.active_batch();
+        let guard = batch.lock().expect("batch state mutex poisoned");
         guard.snapshot(None, None, None)
     }
 
+    pub fn overview(&self) -> ProfilesOverview {
+        let guard = self.profiles.lock().expect("profiles mutex poisoned");
+        let mut summaries: Vec<ProfileSummary> = guard.iter().map(|p| p.to_summary()).collect();
+        summaries.sort_by_key(|s| s.priority_order);
+        ProfilesOverview {
+            profiles: summaries,
+            active_profile_id: self.active_id(),
+            multi_printer_mode: *self
+                .multi_printer_mode
+                .lock()
+                .expect("multi_printer_mode mutex poisoned"),
+        }
+    }
+
     fn is_running(&self) -> bool {
-        self.inner
+        self.active_batch()
             .lock()
             .expect("batch state mutex poisoned")
             .is_running()
     }
 
     fn is_paused(&self) -> bool {
-        self.inner
+        self.active_batch()
             .lock()
             .expect("batch state mutex poisoned")
             .is_paused
     }
 
     fn send_control(&self, cmd: ControlCommand) -> Result<(), String> {
-        let guard = self.control_tx.lock().expect("control sender mutex poisoned");
-        let Some(tx) = guard.as_ref() else {
+        let id = self.active_id();
+        self.send_control_to(&id, cmd)
+    }
+
+    fn send_control_to(&self, profile_id: &str, cmd: ControlCommand) -> Result<(), String> {
+        let guard = self.profiles.lock().expect("profiles mutex poisoned");
+        let entry = guard
+            .iter()
+            .find(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        let Some(tx) = entry.control_tx.as_ref() else {
             return Err("no batch is running".to_string());
         };
         tx.send(cmd).map_err(|_| "no batch is running".to_string())
     }
 }
 
-fn validate_queue_mutable(state: &AppState) -> Result<(), String> {
-    if state.is_running() {
-        return Err("cannot modify the queue while a batch is running".to_string());
+fn persist_store(
+    app: &AppHandle,
+    profiles: &Arc<Mutex<Vec<ProfileEntry>>>,
+    active_profile_id: &Arc<Mutex<String>>,
+    multi_printer_mode: &Arc<Mutex<MultiPrinterMode>>,
+) {
+    let Ok(path) = profiles::profiles_path(app) else {
+        return;
+    };
+    let store = {
+        let guard = profiles.lock().expect("profiles mutex poisoned");
+        let active_id = active_profile_id
+            .lock()
+            .expect("active profile mutex poisoned")
+            .clone();
+        let mode = *multi_printer_mode
+            .lock()
+            .expect("multi_printer_mode mutex poisoned");
+        ProfilesStore {
+            version: 1,
+            active_profile_id: active_id,
+            multi_printer_mode: mode,
+            profiles: guard.iter().map(|e| e.to_data()).collect(),
+        }
+    };
+    if let Err(e) = profiles::save_profiles_store(&path, &store) {
+        eprintln!("warning: could not save profiles: {e}");
+    }
+}
+
+fn validate_queue_editable(state: &AppState) -> Result<(), String> {
+    if state.is_running() && !state.is_paused() {
+        return Err("pause printing before modifying the queue".to_string());
     }
     Ok(())
 }
@@ -131,10 +312,14 @@ fn jobs_from_inputs(inputs: &[String], recursive: bool, rejected: &mut Vec<Strin
     jobs
 }
 
-fn add_jobs(state: &AppState, jobs: Vec<PrintJob>, rejected: Vec<String>) -> AddResult {
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    guard.jobs.extend(jobs);
-    let snapshot = guard.snapshot(None, None, None);
+fn add_jobs(app: &AppHandle, state: &AppState, jobs: Vec<PrintJob>, rejected: Vec<String>) -> AddResult {
+    let batch = state.active_batch();
+    let snapshot = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        guard.jobs.extend(jobs);
+        guard.snapshot(None, None, None)
+    };
+    state.persist(app);
     AddResult { snapshot, rejected }
 }
 
@@ -192,27 +377,28 @@ pub async fn get_environment_warnings() -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn add_files(state: State<'_, AppState>, paths: Vec<String>) -> Result<AddResult, String> {
-    validate_queue_mutable(&state)?;
+pub fn add_files(app: AppHandle, state: State<'_, AppState>, paths: Vec<String>) -> Result<AddResult, String> {
+    validate_queue_editable(&state)?;
     let mut rejected = Vec::new();
     let jobs = jobs_from_inputs(&paths, false, &mut rejected);
-    Ok(add_jobs(&state, jobs, rejected))
+    Ok(add_jobs(&app, &state, jobs, rejected))
 }
 
 #[tauri::command]
 pub fn add_folder(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     recursive: bool,
 ) -> Result<AddResult, String> {
-    validate_queue_mutable(&state)?;
+    validate_queue_editable(&state)?;
     let dir = Path::new(&path);
     if !dir.is_dir() {
         return Err(format!("folder not found: {path}"));
     }
     let mut rejected = Vec::new();
     let jobs = jobs_from_inputs(&[path], recursive, &mut rejected);
-    Ok(add_jobs(&state, jobs, rejected))
+    Ok(add_jobs(&app, &state, jobs, rejected))
 }
 
 /// Paths copied in the OS file manager (Explorer/Finder/Nautilus), pasted
@@ -236,34 +422,37 @@ pub fn read_clipboard_files() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 pub fn add_pasted_paths(
+    app: AppHandle,
     state: State<'_, AppState>,
     paths: Vec<String>,
     recursive: bool,
 ) -> Result<AddResult, String> {
-    validate_queue_mutable(&state)?;
+    validate_queue_editable(&state)?;
     let mut rejected = Vec::new();
     let jobs = jobs_from_inputs(&paths, recursive, &mut rejected);
-    Ok(add_jobs(&state, jobs, rejected))
+    Ok(add_jobs(&app, &state, jobs, rejected))
 }
 
 #[tauri::command]
 pub fn import_list_file(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     recursive: bool,
 ) -> Result<AddResult, String> {
-    validate_queue_mutable(&state)?;
+    validate_queue_editable(&state)?;
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read list file {path}: {e}"))?;
     let lines: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     let mut rejected = Vec::new();
     let jobs = jobs_from_inputs(&lines, recursive, &mut rejected);
-    Ok(add_jobs(&state, jobs, rejected))
+    Ok(add_jobs(&app, &state, jobs, rejected))
 }
 
 #[tauri::command]
 pub fn export_list_file(state: State<'_, AppState>, path: String) -> Result<usize, String> {
-    let guard = state.inner.lock().expect("batch state mutex poisoned");
+    let batch = state.active_batch();
+    let guard = batch.lock().expect("batch state mutex poisoned");
     let mut out = String::new();
     for job in &guard.jobs {
         out.push_str(&job.source_path);
@@ -285,7 +474,8 @@ fn csv_escape(field: &str) -> String {
 
 #[tauri::command]
 pub fn export_report(state: State<'_, AppState>, path: String) -> Result<usize, String> {
-    let guard = state.inner.lock().expect("batch state mutex poisoned");
+    let batch = state.active_batch();
+    let guard = batch.lock().expect("batch state mutex poisoned");
     let mut out = String::from("filename,format,status,pages,size_bytes,copies,error,warning\n");
     for job in &guard.jobs {
         let pages = job.metadata.page_count.map(|n| n.to_string()).unwrap_or_default();
@@ -319,7 +509,8 @@ pub fn export_report(state: State<'_, AppState>, path: String) -> Result<usize, 
 pub fn open_job(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
     let path = {
-        let guard = state.inner.lock().expect("batch state mutex poisoned");
+        let batch = state.active_batch();
+        let guard = batch.lock().expect("batch state mutex poisoned");
         let job = guard
             .jobs
             .iter()
@@ -336,42 +527,76 @@ pub fn open_job(app: AppHandle, state: State<'_, AppState>, id: String) -> Resul
 }
 
 #[tauri::command]
-pub fn remove_job(state: State<'_, AppState>, id: String) -> Result<ProgressEvent, String> {
-    validate_queue_mutable(&state)?;
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    guard.jobs.retain(|j| j.id != id);
-    Ok(guard.snapshot(None, None, None))
+pub fn remove_job(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<ProgressEvent, String> {
+    validate_queue_editable(&state)?;
+    let paused = state.is_running() && state.is_paused();
+    let batch = state.active_batch();
+    let snap = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        guard.jobs.retain(|j| j.id != id || (paused && j.status != JobStatus::Queued));
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub fn remove_jobs(state: State<'_, AppState>, ids: Vec<String>) -> Result<ProgressEvent, String> {
-    validate_queue_mutable(&state)?;
+pub fn remove_jobs(app: AppHandle, state: State<'_, AppState>, ids: Vec<String>) -> Result<ProgressEvent, String> {
+    validate_queue_editable(&state)?;
+    let paused = state.is_running() && state.is_paused();
     let id_set: HashSet<String> = ids.into_iter().collect();
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    guard.jobs.retain(|j| !id_set.contains(&j.id));
-    Ok(guard.snapshot(None, None, None))
+    let batch = state.active_batch();
+    let snap = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        guard.jobs.retain(|j| !id_set.contains(&j.id) || (paused && j.status != JobStatus::Queued));
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
 pub fn move_job(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     direction: String,
 ) -> Result<ProgressEvent, String> {
-    validate_queue_mutable(&state)?;
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    let Some(pos) = guard.jobs.iter().position(|j| j.id == id) else {
-        return Err("job not found".to_string());
+    validate_queue_editable(&state)?;
+    let paused = state.is_running() && state.is_paused();
+    let batch = state.active_batch();
+    let snap = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        let Some(pos) = guard.jobs.iter().position(|j| j.id == id) else {
+            return Err("job not found".to_string());
+        };
+        if paused && guard.jobs[pos].status != JobStatus::Queued {
+            return Err("only unprinted (queued) files can be reordered while paused".to_string());
+        }
+        let target = match direction.as_str() {
+            "up" => {
+                if paused {
+                    (0..pos).rev().find(|&i| guard.jobs[i].status == JobStatus::Queued)
+                } else {
+                    pos.checked_sub(1)
+                }
+            }
+            "down" => {
+                if paused {
+                    ((pos + 1)..guard.jobs.len()).find(|&i| guard.jobs[i].status == JobStatus::Queued)
+                } else {
+                    Some(pos + 1).filter(|t| *t < guard.jobs.len())
+                }
+            }
+            other => return Err(format!("unknown direction: {other}")),
+        };
+        if let Some(target) = target {
+            guard.jobs.swap(pos, target);
+        }
+        guard.snapshot(None, None, None)
     };
-    let target = match direction.as_str() {
-        "up" => pos.checked_sub(1),
-        "down" => Some(pos + 1).filter(|t| *t < guard.jobs.len()),
-        other => return Err(format!("unknown direction: {other}")),
-    };
-    if let Some(target) = target {
-        guard.jobs.swap(pos, target);
-    }
-    Ok(guard.snapshot(None, None, None))
+    state.persist(&app);
+    Ok(snap)
 }
 
 /// Compute the new ordering after moving the selected indices one step as a
@@ -411,38 +636,78 @@ fn reorder_indexes(len: usize, selected: &HashSet<usize>, up: bool) -> Option<Ve
 
 #[tauri::command]
 pub fn move_jobs(
+    app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
     direction: String,
 ) -> Result<ProgressEvent, String> {
-    validate_queue_mutable(&state)?;
+    validate_queue_editable(&state)?;
+    let paused = state.is_running() && state.is_paused();
     let up = match direction.as_str() {
         "up" => true,
         "down" => false,
         other => return Err(format!("unknown direction: {other}")),
     };
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-    let selected: HashSet<usize> = guard
-        .jobs
-        .iter()
-        .enumerate()
-        .filter(|(_, job)| id_set.contains(job.id.as_str()))
-        .map(|(i, _)| i)
-        .collect();
-    if let Some(order) = reorder_indexes(guard.jobs.len(), &selected, up) {
-        let old = guard.jobs.clone();
-        guard.jobs = order.iter().map(|i| old[*i].clone()).collect();
-    }
-    Ok(guard.snapshot(None, None, None))
+    let batch = state.active_batch();
+    let snap = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        if paused {
+            let queued_indices: Vec<usize> = guard
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.status == JobStatus::Queued)
+                .map(|(i, _)| i)
+                .collect();
+            let selected_in_queued: HashSet<usize> = queued_indices
+                .iter()
+                .enumerate()
+                .filter(|(_, &orig_i)| id_set.contains(guard.jobs[orig_i].id.as_str()))
+                .map(|(qi, _)| qi)
+                .collect();
+            if let Some(order) = reorder_indexes(queued_indices.len(), &selected_in_queued, up) {
+                let queued_jobs: Vec<PrintJob> =
+                    order.iter().map(|&qi| guard.jobs[queued_indices[qi]].clone()).collect();
+                for (qi, &orig_i) in queued_indices.iter().enumerate() {
+                    guard.jobs[orig_i] = queued_jobs[qi].clone();
+                }
+            }
+        } else {
+            let selected: HashSet<usize> = guard
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| id_set.contains(job.id.as_str()))
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(order) = reorder_indexes(guard.jobs.len(), &selected, up) {
+                let old = guard.jobs.clone();
+                guard.jobs = order.iter().map(|i| old[*i].clone()).collect();
+            }
+        }
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
-pub fn clear_jobs(state: State<'_, AppState>) -> Result<ProgressEvent, String> {
-    validate_queue_mutable(&state)?;
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    guard.jobs.clear();
-    Ok(guard.snapshot(None, None, None))
+pub fn clear_jobs(app: AppHandle, state: State<'_, AppState>) -> Result<ProgressEvent, String> {
+    validate_queue_editable(&state)?;
+    let paused = state.is_running() && state.is_paused();
+    let batch = state.active_batch();
+    let snap = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        if paused {
+            guard.jobs.retain(|j| j.status != JobStatus::Queued);
+        } else {
+            guard.jobs.clear();
+        }
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -478,6 +743,81 @@ pub fn load_profile(path: String) -> Result<AppSettings, String> {
         .map_err(|e| format!("invalid settings profile {path}: {e}"))
 }
 
+fn launch_profile_engine(
+    app: AppHandle,
+    profiles_arc: Arc<Mutex<Vec<ProfileEntry>>>,
+    active_id_arc: Arc<Mutex<String>>,
+    mode_arc: Arc<Mutex<MultiPrinterMode>>,
+    profile_id: String,
+    config: StartConfig,
+) -> Result<ProgressEvent, String> {
+    let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlCommand>();
+    let batch = {
+        let mut guard = profiles_arc.lock().expect("profiles mutex poisoned");
+        let entry = guard
+            .iter_mut()
+            .find(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        let batch = entry.batch.clone();
+        {
+            let mut b = batch.lock().expect("batch state mutex poisoned");
+            if b.is_running() {
+                return Err(format!("profile '{}' is already running", entry.data.name));
+            }
+            if b.jobs.is_empty() {
+                return Err(format!("profile '{}' has no files in the queue", entry.data.name));
+            }
+            for (job_id, delay) in config.per_job_delays.clone() {
+                if let Some(job) = b.jobs.iter_mut().find(|j| j.id == job_id) {
+                    job.per_job_delay_secs = delay;
+                }
+            }
+            for (job_id, style) in config.per_job_styles.clone() {
+                if let Some(job) = b.jobs.iter_mut().find(|j| j.id == job_id) {
+                    job.print_style = style;
+                }
+            }
+            let has_queued = b.jobs.iter().any(|j| j.status == JobStatus::Queued);
+            if !has_queued {
+                for job in b.jobs.iter_mut() {
+                    job.status = JobStatus::Queued;
+                    job.error = None;
+                    job.warning = None;
+                    job.spool_job_id = None;
+                }
+            }
+            b.phase = BatchPhase::Running;
+            b.is_paused = false;
+        }
+        entry.control_tx = Some(control_tx);
+        batch
+    };
+
+    let snap = batch.lock().expect("batch state mutex poisoned").snapshot(None, None, None);
+
+    let sink_app = app.clone();
+    let on_event: crate::engine::EventSink = Arc::new(move |event| {
+        let _ = sink_app.emit("batch://progress", event);
+    });
+
+    let p_app = app.clone();
+    let p_profiles = profiles_arc.clone();
+    let p_active = active_id_arc.clone();
+    let p_mode = mode_arc.clone();
+    let on_persist: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        persist_store(&p_app, &p_profiles, &p_active, &p_mode);
+    });
+
+    let engine = BatchEngine::new(PlatformBackend, batch, control_rx, on_event).with_persist(on_persist);
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = engine.run(config).await {
+            eprintln!("batch engine stopped with error: {e}");
+        }
+    });
+
+    Ok(snap)
+}
+
 #[tauri::command]
 pub fn start_batch(
     app: AppHandle,
@@ -490,52 +830,28 @@ pub fn start_batch(
     if config.timing.poll_interval_ms == 0 {
         config.timing.poll_interval_ms = 1000;
     }
-
-    let (control_tx, control_rx) = mpsc::unbounded_channel::<ControlCommand>();
-
+    let profile_id = state.active_id();
     {
-        let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-        if guard.is_running() {
-            return Err("a batch is already running".to_string());
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        if let Some(entry) = guard.iter_mut().find(|p| p.data.id == profile_id) {
+            entry.data.printer = Some(config.printer.clone());
+            entry.data.timing = config.timing.clone();
+            entry.data.default_style = config.default_style.clone();
+            entry.data.report_page = config.report_page;
+            entry.data.remove_printed_items = config.remove_printed_items;
+            entry.data.post_processing = config.post_processing.clone();
         }
-        if guard.jobs.is_empty() {
-            return Err("add at least one file to the queue".to_string());
-        }
-        for (job_id, delay) in config.per_job_delays.clone() {
-            if let Some(job) = guard.jobs.iter_mut().find(|j| j.id == job_id) {
-                job.per_job_delay_secs = delay;
-            }
-        }
-        for (job_id, style) in config.per_job_styles.clone() {
-            if let Some(job) = guard.jobs.iter_mut().find(|j| j.id == job_id) {
-                job.print_style = style;
-            }
-        }
-        for job in guard.jobs.iter_mut() {
-            job.status = crate::models::JobStatus::Queued;
-            job.error = None;
-            job.warning = None;
-            job.spool_job_id = None;
-        }
-        guard.phase = crate::models::BatchPhase::Running;
-        guard.is_paused = false;
     }
-
-    *state.control_tx.lock().expect("control sender mutex poisoned") = Some(control_tx);
-
-    let sink_app = app.clone();
-    let on_event: crate::engine::EventSink = Arc::new(move |event| {
-        let _ = sink_app.emit("batch://progress", event);
-    });
-
-    let engine = BatchEngine::new(PlatformBackend, state.inner.clone(), control_rx, on_event);
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = engine.run(config).await {
-            eprintln!("batch engine stopped with error: {e}");
-        }
-    });
-
-    Ok(state.snapshot())
+    let snap = launch_profile_engine(
+        app.clone(),
+        state.profiles.clone(),
+        state.active_profile_id.clone(),
+        state.multi_printer_mode.clone(),
+        profile_id,
+        config,
+    )?;
+    state.persist(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -564,11 +880,10 @@ pub fn update_job_styles(
     state: State<'_, AppState>,
     updates: Vec<(String, PrintStyle)>,
 ) -> Result<ProgressEvent, String> {
-    if state.is_running() && !state.is_paused() {
-        return Err("pause printing before changing print styles".to_string());
-    }
+    validate_queue_editable(&state)?;
+    let batch = state.active_batch();
     let snapshot = {
-        let mut guard = state.inner.lock().expect("batch state mutex poisoned");
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
         let mut updated = 0usize;
         for (job_id, style) in updates {
             if let Some(job) = guard.jobs.iter_mut().find(|j| j.id == job_id) {
@@ -583,7 +898,32 @@ pub fn update_job_styles(
         }
         guard.snapshot(None, None, None)
     };
+    state.persist(&app);
     let _ = app.emit("batch://progress", snapshot.clone());
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn update_job_delay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    delay: Option<u32>,
+) -> Result<ProgressEvent, String> {
+    validate_queue_editable(&state)?;
+    let batch = state.active_batch();
+    let snapshot = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        let Some(job) = guard.jobs.iter_mut().find(|j| j.id == id) else {
+            return Err("job not found".to_string());
+        };
+        if job.status != JobStatus::Queued {
+            return Err("only unprinted (queued) files can have their delay changed".to_string());
+        }
+        job.per_job_delay_secs = delay;
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
     Ok(snapshot)
 }
 
@@ -596,8 +936,9 @@ pub fn reset_batch(app: AppHandle, state: State<'_, AppState>) -> Result<Progres
         state.send_control(ControlCommand::ResetBatch)?;
         return Ok(state.snapshot());
     }
+    let batch = state.active_batch();
     let snapshot = {
-        let mut guard = state.inner.lock().expect("batch state mutex poisoned");
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
         guard.phase = BatchPhase::Idle;
         guard.is_paused = false;
         for job in guard.jobs.iter_mut() {
@@ -608,63 +949,84 @@ pub fn reset_batch(app: AppHandle, state: State<'_, AppState>) -> Result<Progres
         }
         guard.snapshot(None, None, Some("Batch reset — all files queued".to_string()))
     };
+    state.persist(&app);
     let _ = app.emit("batch://progress", snapshot.clone());
     Ok(snapshot)
 }
 
 #[tauri::command]
 pub fn sort_jobs(
+    app: AppHandle,
     state: State<'_, AppState>,
     by: String,
     ascending: bool,
 ) -> Result<ProgressEvent, String> {
-    validate_queue_mutable(&state)?;
-    let mut guard = state.inner.lock().expect("batch state mutex poisoned");
-    let status_rank = |s: JobStatus| -> u8 {
-        match s {
-            JobStatus::Queued => 0,
-            JobStatus::Converting => 1,
-            JobStatus::Spooling => 2,
-            JobStatus::WaitingCooldown => 3,
-            JobStatus::Completed => 4,
-            JobStatus::Failed => 5,
-            JobStatus::Cancelled => 6,
-        }
-    };
-    guard.jobs.sort_by(|a, b| {
-        let ord = match by.as_str() {
-            "filename" => a
-                .file_name
-                .to_lowercase()
-                .cmp(&b.file_name.to_lowercase()),
-            "format" => a
-                .format
-                .as_str()
-                .cmp(b.format.as_str())
-                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
-            "pages" => a
-                .metadata
-                .page_count
-                .unwrap_or(0)
-                .cmp(&b.metadata.page_count.unwrap_or(0))
-                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
-            "size" => a
-                .metadata
-                .file_size_bytes
-                .cmp(&b.metadata.file_size_bytes)
-                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
-            "status" => status_rank(a.status)
-                .cmp(&status_rank(b.status))
-                .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
-            _ => std::cmp::Ordering::Equal,
+    validate_queue_editable(&state)?;
+    let paused = state.is_running() && state.is_paused();
+    let batch = state.active_batch();
+    let snap = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        let status_rank = |s: JobStatus| -> u8 {
+            match s {
+                JobStatus::Queued => 0,
+                JobStatus::Converting => 1,
+                JobStatus::Spooling => 2,
+                JobStatus::WaitingCooldown => 3,
+                JobStatus::Completed => 4,
+                JobStatus::Failed => 5,
+                JobStatus::Cancelled => 6,
+            }
         };
-        if ascending {
-            ord
+        let cmp_jobs = |a: &PrintJob, b: &PrintJob| {
+            let ord = match by.as_str() {
+                "filename" => a
+                    .file_name
+                    .to_lowercase()
+                    .cmp(&b.file_name.to_lowercase()),
+                "format" => a
+                    .format
+                    .as_str()
+                    .cmp(b.format.as_str())
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                "pages" => a
+                    .metadata
+                    .page_count
+                    .unwrap_or(0)
+                    .cmp(&b.metadata.page_count.unwrap_or(0))
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                "size" => a
+                    .metadata
+                    .file_size_bytes
+                    .cmp(&b.metadata.file_size_bytes)
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                "status" => status_rank(a.status)
+                    .cmp(&status_rank(b.status))
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                _ => std::cmp::Ordering::Equal,
+            };
+            if ascending { ord } else { ord.reverse() }
+        };
+        if paused {
+            let queued_indices: Vec<usize> = guard
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.status == JobStatus::Queued)
+                .map(|(i, _)| i)
+                .collect();
+            let mut queued_jobs: Vec<PrintJob> =
+                queued_indices.iter().map(|&i| guard.jobs[i].clone()).collect();
+            queued_jobs.sort_by(cmp_jobs);
+            for (qi, &orig_i) in queued_indices.iter().enumerate() {
+                guard.jobs[orig_i] = queued_jobs[qi].clone();
+            }
         } else {
-            ord.reverse()
+            guard.jobs.sort_by(cmp_jobs);
         }
-    });
-    Ok(guard.snapshot(None, None, None))
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -681,6 +1043,361 @@ pub fn open_url(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|e| format!("could not open URL: {e}"))
+}
+
+#[tauri::command]
+pub fn get_profiles_overview(state: State<'_, AppState>) -> ProfilesOverview {
+    state.overview()
+}
+
+#[tauri::command]
+pub fn create_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    duplicate_from_active: bool,
+) -> Result<ProfilesOverview, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("profile name cannot be empty".to_string());
+    }
+    let id = format!(
+        "prof-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let active_id = state.active_id();
+        let mut data = if duplicate_from_active {
+            let src = guard
+                .iter()
+                .find(|p| p.data.id == active_id)
+                .unwrap_or(&guard[0]);
+            let mut d = src.data.clone();
+            d.jobs = Vec::new();
+            d
+        } else {
+            profiles::default_profile_from_settings(&AppSettings::default())
+        };
+        data.id = id.clone();
+        data.name = trimmed.to_string();
+        data.priority_order = guard.len();
+        guard.push(ProfileEntry::from_data(data));
+    }
+    *state
+        .active_profile_id
+        .lock()
+        .expect("active profile mutex poisoned") = id;
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn switch_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<ProgressEvent, String> {
+    {
+        let guard = state.profiles.lock().expect("profiles mutex poisoned");
+        if !guard.iter().any(|p| p.data.id == profile_id) {
+            return Err("profile not found".to_string());
+        }
+    }
+    *state
+        .active_profile_id
+        .lock()
+        .expect("active profile mutex poisoned") = profile_id;
+    state.persist(&app);
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+pub fn rename_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    name: String,
+) -> Result<ProfilesOverview, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("profile name cannot be empty".to_string());
+    }
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let entry = guard
+            .iter_mut()
+            .find(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        entry.data.name = trimmed.to_string();
+    }
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn delete_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<ProfilesOverview, String> {
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        if guard.len() <= 1 {
+            return Err("cannot delete the last profile".to_string());
+        }
+        let pos = guard
+            .iter()
+            .position(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        if guard[pos]
+            .batch
+            .lock()
+            .expect("batch state mutex poisoned")
+            .is_running()
+        {
+            return Err("cannot delete a profile while it is printing".to_string());
+        }
+        guard.remove(pos);
+        for (i, e) in guard.iter_mut().enumerate() {
+            e.data.priority_order = i;
+        }
+        let mut active = state
+            .active_profile_id
+            .lock()
+            .expect("active profile mutex poisoned");
+        if *active == profile_id {
+            *active = guard[0].data.id.clone();
+        }
+    }
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub fn update_profile_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    printer: Option<String>,
+    timing: TimingConfig,
+    default_style: PrintStyle,
+    recursive_folders: bool,
+    report_page: bool,
+    remove_printed_items: bool,
+    post_processing: PostProcessingSettings,
+) -> Result<ProfilesOverview, String> {
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let entry = guard
+            .iter_mut()
+            .find(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        entry.data.printer = printer;
+        entry.data.timing = timing;
+        entry.data.default_style = default_style;
+        entry.data.recursive_folders = recursive_folders;
+        entry.data.report_page = report_page;
+        entry.data.remove_printed_items = remove_printed_items;
+        entry.data.post_processing = post_processing;
+    }
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn set_profile_order(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<ProfilesOverview, String> {
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        for (idx, id) in ordered_ids.iter().enumerate() {
+            if let Some(entry) = guard.iter_mut().find(|p| p.data.id == *id) {
+                entry.data.priority_order = idx;
+            }
+        }
+        guard.sort_by_key(|e| e.data.priority_order);
+        for (i, e) in guard.iter_mut().enumerate() {
+            e.data.priority_order = i;
+        }
+    }
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn set_multi_printer_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: MultiPrinterMode,
+) -> ProfilesOverview {
+    *state
+        .multi_printer_mode
+        .lock()
+        .expect("multi_printer_mode mutex poisoned") = mode;
+    state.persist(&app);
+    state.overview()
+}
+
+#[tauri::command]
+pub fn export_workspace_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+    path: String,
+) -> Result<(), String> {
+    let data = {
+        let guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let entry = guard
+            .iter()
+            .find(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        entry.to_data()
+    };
+    let text = serde_json::to_string_pretty(&data)
+        .map_err(|e| format!("could not serialise profile: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("could not write profile {path}: {e}"))
+}
+
+#[tauri::command]
+pub fn import_workspace_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ProfilesOverview, String> {
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read profile {path}: {e}"))?;
+    let mut data = serde_json::from_str::<ProfileData>(&text)
+        .map_err(|e| format!("invalid workspace profile {path}: {e}"))?;
+    data.id = format!(
+        "prof-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    for job in &mut data.jobs {
+        match job.status {
+            JobStatus::Converting | JobStatus::Spooling | JobStatus::WaitingCooldown => {
+                job.status = JobStatus::Queued;
+                job.spool_job_id = None;
+            }
+            _ => {}
+        }
+    }
+    let new_id = data.id.clone();
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        data.priority_order = guard.len();
+        guard.push(ProfileEntry::from_data(data));
+    }
+    *state
+        .active_profile_id
+        .lock()
+        .expect("active profile mutex poisoned") = new_id;
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn start_all_profiles(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    page_size: PageSize,
+) -> Result<ProfilesOverview, String> {
+    let mode = *state
+        .multi_printer_mode
+        .lock()
+        .expect("multi_printer_mode mutex poisoned");
+
+    // Collect eligible profiles (have printer + queued files, not already running) in priority_order.
+    let mut targets: Vec<(String, String, StartConfig, Arc<Mutex<BatchState>>, mpsc::UnboundedReceiver<ControlCommand>)> = Vec::new();
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        guard.sort_by_key(|e| e.data.priority_order);
+        for entry in guard.iter_mut() {
+            let Some(printer) = entry.data.printer.clone().filter(|p| !p.trim().is_empty()) else {
+                continue;
+            };
+            let mut b = entry.batch.lock().expect("batch state mutex poisoned");
+            if b.is_running() || !b.jobs.iter().any(|j| j.status == JobStatus::Queued) {
+                continue;
+            }
+            b.phase = BatchPhase::Running;
+            b.is_paused = false;
+            drop(b);
+            let (tx, rx) = mpsc::unbounded_channel::<ControlCommand>();
+            entry.control_tx = Some(tx);
+            let cfg = StartConfig {
+                printer: printer.clone(),
+                timing: entry.data.timing.clone(),
+                page_size,
+                default_style: entry.data.default_style.clone(),
+                report_page: entry.data.report_page,
+                remove_printed_items: entry.data.remove_printed_items,
+                post_processing: entry.data.post_processing.clone(),
+                per_job_delays: Vec::new(),
+                per_job_styles: Vec::new(),
+            };
+            targets.push((entry.data.id.clone(), printer, cfg, entry.batch.clone(), rx));
+        }
+    }
+
+    if targets.is_empty() {
+        return Err("no profiles have both a selected printer and queued files".to_string());
+    }
+
+    let make_persist = |app: &AppHandle, state: &AppState| -> Arc<dyn Fn() + Send + Sync> {
+        let p_app = app.clone();
+        let p_profiles = state.profiles.clone();
+        let p_active = state.active_profile_id.clone();
+        let p_mode = state.multi_printer_mode.clone();
+        Arc::new(move || {
+            persist_store(&p_app, &p_profiles, &p_active, &p_mode);
+        })
+    };
+
+    let run_group = |group: Vec<(String, String, StartConfig, Arc<Mutex<BatchState>>, mpsc::UnboundedReceiver<ControlCommand>)>,
+                     app: AppHandle,
+                     on_persist: Arc<dyn Fn() + Send + Sync>| {
+        tauri::async_runtime::spawn(async move {
+            for (_pid, _printer, cfg, batch, rx) in group {
+                let sink_app = app.clone();
+                let on_event: crate::engine::EventSink = Arc::new(move |event| {
+                    let _ = sink_app.emit("batch://progress", event);
+                });
+                let engine = BatchEngine::new(PlatformBackend, batch, rx, on_event)
+                    .with_persist(on_persist.clone());
+                if let Err(e) = engine.run(cfg).await {
+                    eprintln!("profile batch engine error: {e}");
+                }
+            }
+        });
+    };
+
+    let on_persist = make_persist(&app, &state);
+    match mode {
+        MultiPrinterMode::Sequential => {
+            run_group(targets, app.clone(), on_persist);
+        }
+        MultiPrinterMode::Parallel => {
+            let mut by_printer: HashMap<String, Vec<_>> = HashMap::new();
+            for item in targets {
+                by_printer.entry(item.1.clone()).or_default().push(item);
+            }
+            for (_, group) in by_printer {
+                run_group(group, app.clone(), on_persist.clone());
+            }
+        }
+    }
+
+    state.persist(&app);
+    Ok(state.overview())
 }
 
 // PrintBackend is needed in scope for PlatformBackend method calls above.

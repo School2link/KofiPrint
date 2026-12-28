@@ -4,9 +4,11 @@ mod engine;
 mod error;
 mod models;
 mod printer;
+mod profiles;
 mod settings;
 
 use commands::AppState;
+use tauri::Manager;
 
 pub fn run() {
     tauri::Builder::default()
@@ -14,6 +16,11 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            state.load_from_disk(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::list_printers,
             commands::get_printer_capabilities,
@@ -42,10 +49,22 @@ pub fn run() {
             commands::skip_cooldown,
             commands::cancel_batch,
             commands::update_job_styles,
+            commands::update_job_delay,
             commands::reset_batch,
             commands::sort_jobs,
             commands::get_app_version,
             commands::open_url,
+            commands::get_profiles_overview,
+            commands::create_profile,
+            commands::switch_profile,
+            commands::rename_profile,
+            commands::delete_profile,
+            commands::update_profile_settings,
+            commands::set_profile_order,
+            commands::set_multi_printer_mode,
+            commands::export_workspace_profile,
+            commands::import_workspace_profile,
+            commands::start_all_profiles,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KofiPrint Batch Print");

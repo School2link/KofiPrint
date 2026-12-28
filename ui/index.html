@@ -39,6 +39,18 @@
       <button id="settingsBtn" type="button" title="Default print styles and saved settings">⚙ Settings</button>
     </header>
 
+    <div id="profileBar" class="profile-bar">
+      <div id="profileTabs" class="profile-tabs" role="tablist" aria-label="Print profiles"></div>
+      <div class="profile-actions">
+        <button id="newProfileBtn" type="button" class="small">+ New Profile</button>
+        <button id="renameProfileBtn" type="button" class="small">Rename</button>
+        <button id="deleteProfileBtn" type="button" class="small danger-ghost">Delete</button>
+        <button id="saveWorkspaceBtn" type="button" class="small">Save Profile…</button>
+        <button id="openWorkspaceBtn" type="button" class="small">Open Profile…</button>
+        <button id="orchestrateBtn" type="button" class="small primary">Run All Profiles…</button>
+      </div>
+    </div>
+
     <div id="updateBanner" class="update-banner" hidden>
       <span id="updateText"></span>
       <span class="row-inline">
@@ -222,6 +234,70 @@
         <div class="modal-actions">
           <button id="confirmCancelBtn" type="button">Cancel</button>
           <button id="confirmOkBtn" type="button" class="danger">Reset all to Queued</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Multi-profile orchestration modal -->
+    <div id="profilesModal" class="modal-backdrop" hidden>
+      <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="profilesModalTitle">
+        <div class="modal-head">
+          <h2 id="profilesModalTitle">Multi-Profile Print Queue &amp; Order</h2>
+          <button id="profilesModalClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+        <p class="muted-note">
+          Profiles targeting the <strong>same printer</strong> always print one after another in the order below.
+          Profiles targeting <strong>different printers</strong> follow the mode you choose.
+        </p>
+        <div class="form-grid">
+          <label class="field">
+            <span>Different printers mode</span>
+            <select id="multiPrinterModeSelect">
+              <option value="parallel">Print at the same time (Parallel)</option>
+              <option value="sequential">One after another in order (Sequential)</option>
+            </select>
+          </label>
+        </div>
+        <table class="queue" style="margin-top: 12px;">
+          <thead>
+            <tr>
+              <th class="col-order">#</th>
+              <th>Profile</th>
+              <th>Printer</th>
+              <th>Queue</th>
+              <th>Status</th>
+              <th class="col-actions">Order</th>
+            </tr>
+          </thead>
+          <tbody id="profilesOrderBody"></tbody>
+        </table>
+        <div class="modal-actions">
+          <button id="profilesModalCancel" type="button">Close</button>
+          <button id="startAllProfilesBtn" type="button" class="primary">Start All Queued Profiles</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Profile name prompt modal -->
+    <div id="profileNameModal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="profileNameModalTitle">
+        <div class="modal-head">
+          <h2 id="profileNameModalTitle">New Profile</h2>
+          <button id="profileNameClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+        <div class="form-grid">
+          <label class="field grow">
+            <span>Profile name</span>
+            <input id="profileNameInput" type="text" placeholder="e.g. Invoices - Tray 2" />
+          </label>
+          <label id="profileDupWrap" class="field checkbox inline">
+            <input id="profileDupCheckbox" type="checkbox" checked />
+            <span>Copy current profile's printer &amp; default settings</span>
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button id="profileNameCancel" type="button">Cancel</button>
+          <button id="profileNameSave" type="button" class="primary">Create</button>
         </div>
       </div>
     </div>

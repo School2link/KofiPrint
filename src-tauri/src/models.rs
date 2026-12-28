@@ -492,6 +492,63 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiPrinterMode {
+    #[default]
+    Parallel,
+    Sequential,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileData {
+    pub id: String,
+    pub name: String,
+    pub printer: Option<String>,
+    pub timing: TimingConfig,
+    pub default_style: PrintStyle,
+    #[serde(default)]
+    pub recursive_folders: bool,
+    #[serde(default)]
+    pub report_page: bool,
+    #[serde(default)]
+    pub remove_printed_items: bool,
+    #[serde(default)]
+    pub post_processing: PostProcessingSettings,
+    #[serde(default)]
+    pub jobs: Vec<PrintJob>,
+    #[serde(default)]
+    pub priority_order: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfilesStore {
+    pub version: u32,
+    pub active_profile_id: String,
+    #[serde(default)]
+    pub multi_printer_mode: MultiPrinterMode,
+    pub profiles: Vec<ProfileData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub printer: Option<String>,
+    pub priority_order: usize,
+    pub phase: BatchPhase,
+    pub is_paused: bool,
+    pub queued_count: usize,
+    pub completed_count: usize,
+    pub total_count: usize,
+    pub default_style: PrintStyle,
+    pub timing: TimingConfig,
+    pub recursive_folders: bool,
+    pub report_page: bool,
+    pub remove_printed_items: bool,
+    pub post_processing: PostProcessingSettings,
+}
+
 /// Persisted application settings (the Settings dialog writes these).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -648,6 +705,8 @@ pub enum BatchPhase {
 /// Full state snapshot. Emitted on every status change and cooldown tick.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressEvent {
+    #[serde(default)]
+    pub profile_id: String,
     pub jobs: Vec<PrintJob>,
     pub phase: BatchPhase,
     pub is_paused: bool,
@@ -660,6 +719,8 @@ pub struct ProgressEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchState {
+    #[serde(default)]
+    pub profile_id: String,
     pub jobs: Vec<PrintJob>,
     pub phase: BatchPhase,
     pub is_paused: bool,
@@ -668,6 +729,7 @@ pub struct BatchState {
 impl Default for BatchState {
     fn default() -> Self {
         BatchState {
+            profile_id: "default".to_string(),
             jobs: Vec::new(),
             phase: BatchPhase::Idle,
             is_paused: false,
@@ -678,6 +740,7 @@ impl Default for BatchState {
 impl BatchState {
     pub fn snapshot(&self, current_job_id: Option<String>, remaining: Option<u32>, message: Option<String>) -> ProgressEvent {
         ProgressEvent {
+            profile_id: self.profile_id.clone(),
             jobs: self.jobs.clone(),
             phase: self.phase,
             is_paused: self.is_paused,

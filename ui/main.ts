@@ -120,6 +120,7 @@ interface PrintJob {
 }
 
 interface ProgressEvent {
+  profile_id: string;
   jobs: PrintJob[];
   phase: "idle" | "running" | "done" | "cancelled";
   is_paused: boolean;
@@ -128,6 +129,32 @@ interface ProgressEvent {
   total: number;
   remaining_cooldown_secs: number | null;
   message: string | null;
+}
+
+type MultiPrinterMode = "parallel" | "sequential";
+
+interface ProfileSummary {
+  id: string;
+  name: string;
+  printer: string | null;
+  priority_order: number;
+  phase: "idle" | "running" | "done" | "cancelled";
+  is_paused: boolean;
+  queued_count: number;
+  completed_count: number;
+  total_count: number;
+  default_style: PrintStyle;
+  timing: TimingConfig;
+  recursive_folders: boolean;
+  report_page: boolean;
+  remove_printed_items: boolean;
+  post_processing: PostProcessingSettings;
+}
+
+interface ProfilesOverview {
+  profiles: ProfileSummary[];
+  active_profile_id: string;
+  multi_printer_mode: MultiPrinterMode;
 }
 
 interface AddResult {
@@ -195,6 +222,27 @@ const confirmModal = $<HTMLDivElement>("confirmModal");
 const confirmModalClose = $<HTMLButtonElement>("confirmModalClose");
 const confirmCancelBtn = $<HTMLButtonElement>("confirmCancelBtn");
 const confirmOkBtn = $<HTMLButtonElement>("confirmOkBtn");
+const profileTabs = $<HTMLDivElement>("profileTabs");
+const newProfileBtn = $<HTMLButtonElement>("newProfileBtn");
+const renameProfileBtn = $<HTMLButtonElement>("renameProfileBtn");
+const deleteProfileBtn = $<HTMLButtonElement>("deleteProfileBtn");
+const saveWorkspaceBtn = $<HTMLButtonElement>("saveWorkspaceBtn");
+const openWorkspaceBtn = $<HTMLButtonElement>("openWorkspaceBtn");
+const orchestrateBtn = $<HTMLButtonElement>("orchestrateBtn");
+const profilesModal = $<HTMLDivElement>("profilesModal");
+const profilesModalClose = $<HTMLButtonElement>("profilesModalClose");
+const profilesModalCancel = $<HTMLButtonElement>("profilesModalCancel");
+const multiPrinterModeSelect = $<HTMLSelectElement>("multiPrinterModeSelect");
+const profilesOrderBody = $<HTMLTableSectionElement>("profilesOrderBody");
+const startAllProfilesBtn = $<HTMLButtonElement>("startAllProfilesBtn");
+const profileNameModal = $<HTMLDivElement>("profileNameModal");
+const profileNameModalTitle = $<HTMLHeadingElement>("profileNameModalTitle");
+const profileNameClose = $<HTMLButtonElement>("profileNameClose");
+const profileNameInput = $<HTMLInputElement>("profileNameInput");
+const profileDupWrap = $<HTMLLabelElement>("profileDupWrap");
+const profileDupCheckbox = $<HTMLInputElement>("profileDupCheckbox");
+const profileNameCancel = $<HTMLButtonElement>("profileNameCancel");
+const profileNameSave = $<HTMLButtonElement>("profileNameSave");
 const progressTrack = $<HTMLDivElement>("progressTrack");
 const progressFill = $<HTMLDivElement>("progressFill");
 const progressText = $<HTMLParagraphElement>("progressText");
@@ -246,6 +294,8 @@ let modalSettings: AppSettings = defaultSettings();
 let sortBy: string | null = null;
 let sortAscending = true;
 let latestReleaseUrl: string | null = null;
+let profilesOverview: ProfilesOverview | null = null;
+let profileNameMode: "create" | "rename" = "create";
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
@@ -1043,6 +1093,8 @@ function render(next: ProgressEvent): void {
   if (anchorId !== null && !existing.has(anchorId)) anchorId = null;
 
   const running = next.phase === "running";
+  const paused = running && next.is_paused;
+  const queueEditable = !running || paused;
   startBtn.disabled = running || next.total === 0;
   pauseBtn.disabled = !running;
   pauseBtn.textContent = next.is_paused ? "Resume" : "Pause";
@@ -1056,12 +1108,12 @@ function render(next: ProgressEvent): void {
   delayInput.disabled = running;
   copiesInput.disabled = running;
   continueCheckbox.disabled = running;
-  recursiveCheckbox.disabled = running;
-  addFilesBtn.disabled = running;
-  addFolderBtn.disabled = running;
-  pasteBtn.disabled = running;
-  importListBtn.disabled = running;
-  clearBtn.disabled = running || next.total === 0;
+  recursiveCheckbox.disabled = !queueEditable;
+  addFilesBtn.disabled = !queueEditable;
+  addFolderBtn.disabled = !queueEditable;
+  pasteBtn.disabled = !queueEditable;
+  importListBtn.disabled = !queueEditable;
+  clearBtn.disabled = !queueEditable || next.total === 0;
 
   const pct = next.total === 0 ? 0 : Math.round((next.completed / next.total) * 100);
   progressFill.style.width = `${pct}%`;
@@ -1092,10 +1144,11 @@ function refreshSelectionUI(): void {
     snapshot?.jobs.some((j) => selectedIds.has(j.id) && j.status === "queued") ?? false;
   bulkBar.hidden = count === 0;
   bulkText.textContent = `${count} selected`;
-  bulkStyleBtn.disabled = count === 0 || (running && !(paused && hasSelectedQueued));
-  bulkMoveUpBtn.disabled = running || count === 0;
-  bulkMoveDownBtn.disabled = running || count === 0;
-  bulkRemoveBtn.disabled = running || count === 0;
+  const bulkEditable = count > 0 && (!running || (paused && hasSelectedQueued));
+  bulkStyleBtn.disabled = !bulkEditable;
+  bulkMoveUpBtn.disabled = !bulkEditable;
+  bulkMoveDownBtn.disabled = !bulkEditable;
+  bulkRemoveBtn.disabled = !bulkEditable;
   bulkClearBtn.disabled = count === 0;
   for (const row of Array.from(queueBody.querySelectorAll<HTMLTableRowElement>("tr[data-job-id]"))) {
     const id = row.dataset.jobId ?? "";
@@ -1231,7 +1284,7 @@ function renderQueue(state: ProgressEvent): void {
     delayField.min = "0";
     delayField.step = "1";
     delayField.placeholder = "inherit";
-    delayField.disabled = running;
+    delayField.disabled = !canEditStyle;
     delayField.setAttribute("aria-label", `Delay override for ${job.file_name} in seconds`);
     const currentDelay = delayOverrides.has(job.id)
       ? delayOverrides.get(job.id)
@@ -1241,11 +1294,13 @@ function renderQueue(state: ProgressEvent): void {
     }
     delayField.addEventListener("change", () => {
       const raw = delayField.value.trim();
-      if (raw === "") {
-        delayOverrides.set(job.id, null);
-      } else {
-        const parsed = Number.parseInt(raw, 10);
-        delayOverrides.set(job.id, Number.isNaN(parsed) ? null : Math.max(0, parsed));
+      const parsed = raw === "" ? null : Number.parseInt(raw, 10);
+      const val = parsed === null || Number.isNaN(parsed) ? null : Math.max(0, parsed);
+      delayOverrides.set(job.id, val);
+      if (!running || (paused && job.status === "queued")) {
+        void invoke("update_job_delay", { id: job.id, delay: val }).catch((err) =>
+          showNotice(errorMessage(err)),
+        );
       }
     });
     delayCell.appendChild(delayField);
@@ -1284,9 +1339,9 @@ function renderQueue(state: ProgressEvent): void {
     actions.append(
       mkBtn("Open", `Open ${job.file_name} with the default app`, false, () => void openJob(job.id)),
       mkBtn("Style…", `Print style for ${job.file_name}`, !canEditStyle, () => openStyleEditor([job.id])),
-      mkBtn("Up", `Move ${job.file_name} up`, running || index === 0, () => void moveJob(job.id, "up")),
-      mkBtn("Down", `Move ${job.file_name} down`, running || index === state.jobs.length - 1, () => void moveJob(job.id, "down")),
-      mkBtn("Remove", `Remove ${job.file_name}`, running, () => void removeJob(job.id), true),
+      mkBtn("Up", `Move ${job.file_name} up`, !canEditStyle || index === 0, () => void moveJob(job.id, "up")),
+      mkBtn("Down", `Move ${job.file_name} down`, !canEditStyle || index === state.jobs.length - 1, () => void moveJob(job.id, "down")),
+      mkBtn("Remove", `Remove ${job.file_name}`, !canEditStyle, () => void removeJob(job.id), true),
     );
     actionsCell.appendChild(actions);
     row.appendChild(actionsCell);
@@ -1584,7 +1639,7 @@ function updateSortIndicators(): void {
 }
 
 async function sortQueue(by: string): Promise<void> {
-  if (snapshot?.phase === "running") {
+  if (snapshot?.phase === "running" && !snapshot.is_paused) {
     showNotice("Pause or finish the batch before sorting the queue.");
     return;
   }
@@ -1648,13 +1703,192 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   }
 }
 
+async function refreshProfilesOverview(): Promise<void> {
+  try {
+    profilesOverview = await invoke<ProfilesOverview>("get_profiles_overview");
+    renderProfilesBar();
+    if (!profilesModal.hidden) renderProfilesModal();
+  } catch {
+    // ignore
+  }
+}
+
+function activeProfileSummary(): ProfileSummary | undefined {
+  if (!profilesOverview) return undefined;
+  return profilesOverview.profiles.find((p) => p.id === profilesOverview?.active_profile_id);
+}
+
+function applyProfileSummaryToSettings(prof: ProfileSummary): void {
+  settings = {
+    ...settings,
+    last_printer: prof.printer,
+    timing: clone(prof.timing),
+    default_style: clone(prof.default_style),
+    recursive_folders: prof.recursive_folders,
+    report_page: prof.report_page,
+    remove_printed_items: prof.remove_printed_items,
+    post_processing: clone(prof.post_processing),
+  };
+  applySettingsToTopbar();
+  if (prof.printer && Array.from(printerSelect.options).some((o) => o.value === prof.printer)) {
+    printerSelect.value = prof.printer;
+    void refreshCapabilities();
+  }
+}
+
+async function syncActiveProfileSettings(): Promise<void> {
+  const prof = activeProfileSummary();
+  if (!prof) return;
+  const synced = syncTopbarInto(settings);
+  settings = synced;
+  try {
+    profilesOverview = await invoke<ProfilesOverview>("update_profile_settings", {
+      profileId: prof.id,
+      printer: synced.last_printer,
+      timing: synced.timing,
+      defaultStyle: synced.default_style,
+      recursiveFolders: synced.recursive_folders,
+      reportPage: synced.report_page,
+      removePrintedItems: synced.remove_printed_items,
+      postProcessing: synced.post_processing,
+    });
+    renderProfilesBar();
+  } catch {
+    // ignore
+  }
+}
+
+function renderProfilesBar(): void {
+  if (!profilesOverview) return;
+  profileTabs.replaceChildren();
+  const activeId = profilesOverview.active_profile_id;
+  for (const prof of profilesOverview.profiles) {
+    const tab = document.createElement("button");
+    tab.type = "button";
+    tab.className = prof.id === activeId ? "profile-tab active" : "profile-tab";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(prof.id === activeId));
+
+    const dot = document.createElement("span");
+    dot.className =
+      prof.phase === "running"
+        ? prof.is_paused
+          ? "profile-dot paused"
+          : "profile-dot running"
+        : "profile-dot";
+    tab.appendChild(dot);
+
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = prof.name;
+    tab.appendChild(nameSpan);
+
+    const meta = document.createElement("span");
+    meta.className = "tab-meta";
+    const printerShort = prof.printer ? prof.printer.slice(0, 18) : "No printer";
+    meta.textContent = `(${prof.queued_count}/${prof.total_count} · ${printerShort})`;
+    tab.appendChild(meta);
+
+    tab.addEventListener("click", () => {
+      if (prof.id === activeId) return;
+      void (async () => {
+        try {
+          selectedIds.clear();
+          anchorId = null;
+          delayOverrides.clear();
+          styleOverrides.clear();
+          const snap = await invoke<ProgressEvent>("switch_profile", { profileId: prof.id });
+          await refreshProfilesOverview();
+          const nextProf = activeProfileSummary();
+          if (nextProf) applyProfileSummaryToSettings(nextProf);
+          render(snap);
+        } catch (err) {
+          showNotice(errorMessage(err));
+        }
+      })();
+    });
+    profileTabs.appendChild(tab);
+  }
+  const activeProf = activeProfileSummary();
+  deleteProfileBtn.disabled =
+    profilesOverview.profiles.length <= 1 || activeProf?.phase === "running";
+}
+
+function renderProfilesModal(): void {
+  if (!profilesOverview) return;
+  multiPrinterModeSelect.value = profilesOverview.multi_printer_mode;
+  profilesOrderBody.replaceChildren();
+  const list = profilesOverview.profiles;
+  list.forEach((prof, idx) => {
+    const tr = document.createElement("tr");
+    const tdOrder = document.createElement("td");
+    tdOrder.textContent = String(idx + 1);
+    const tdName = document.createElement("td");
+    tdName.textContent = prof.name;
+    const tdPrinter = document.createElement("td");
+    tdPrinter.textContent = prof.printer || "Not selected";
+    const tdQueue = document.createElement("td");
+    tdQueue.textContent = `${prof.queued_count} queued / ${prof.total_count} total`;
+    const tdStatus = document.createElement("td");
+    tdStatus.textContent =
+      prof.phase === "running" ? (prof.is_paused ? "Paused" : "Printing") : prof.phase;
+    const tdAct = document.createElement("td");
+    const wrap = document.createElement("span");
+    wrap.className = "row-actions";
+
+    const upBtn = document.createElement("button");
+    upBtn.type = "button";
+    upBtn.className = "small";
+    upBtn.textContent = "Up";
+    upBtn.disabled = idx === 0;
+    upBtn.addEventListener("click", () => {
+      const ids = list.map((p) => p.id);
+      [ids[idx - 1], ids[idx]] = [ids[idx], ids[idx - 1]];
+      void invoke<ProfilesOverview>("set_profile_order", { orderedIds: ids })
+        .then((ov) => {
+          profilesOverview = ov;
+          renderProfilesBar();
+          renderProfilesModal();
+        })
+        .catch((err) => showNotice(errorMessage(err)));
+    });
+
+    const downBtn = document.createElement("button");
+    downBtn.type = "button";
+    downBtn.className = "small";
+    downBtn.textContent = "Down";
+    downBtn.disabled = idx === list.length - 1;
+    downBtn.addEventListener("click", () => {
+      const ids = list.map((p) => p.id);
+      [ids[idx], ids[idx + 1]] = [ids[idx + 1], ids[idx]];
+      void invoke<ProfilesOverview>("set_profile_order", { orderedIds: ids })
+        .then((ov) => {
+          profilesOverview = ov;
+          renderProfilesBar();
+          renderProfilesModal();
+        })
+        .catch((err) => showNotice(errorMessage(err)));
+    });
+
+    wrap.append(upBtn, downBtn);
+    tdAct.appendChild(wrap);
+    tr.append(tdOrder, tdName, tdPrinter, tdQueue, tdStatus, tdAct);
+    profilesOrderBody.appendChild(tr);
+  });
+}
+
 async function init(): Promise<void> {
   try {
     settings = await invoke<AppSettings>("get_settings");
   } catch {
     settings = defaultSettings();
   }
-  applySettingsToTopbar();
+  await refreshProfilesOverview();
+  const initialProf = activeProfileSummary();
+  if (initialProf) {
+    applyProfileSummaryToSettings(initialProf);
+  } else {
+    applySettingsToTopbar();
+  }
 
   try {
     render(await invoke<ProgressEvent>("get_snapshot"));
@@ -1663,7 +1897,11 @@ async function init(): Promise<void> {
   }
 
   await listen<ProgressEvent>("batch://progress", (event) => {
-    render(event.payload);
+    const activeId = profilesOverview?.active_profile_id;
+    if (!event.payload.profile_id || !activeId || event.payload.profile_id === activeId) {
+      render(event.payload);
+    }
+    void refreshProfilesOverview();
   }).catch((err: unknown) => {
     showNotice(`Could not subscribe to progress events: ${errorMessage(err)}`);
   });
@@ -1781,6 +2019,7 @@ async function init(): Promise<void> {
         const gathered = gatherModalSettings();
         settings = await invoke<AppSettings>("save_settings", { settings: gathered });
         applySettingsToTopbar();
+        await syncActiveProfileSettings();
         settingsModal.hidden = true;
         showNotice("Settings saved.");
         if (snapshot) render(snapshot);
@@ -1849,6 +2088,170 @@ async function init(): Promise<void> {
     if (evt.key === "Delete" && !typing && selectedIds.size > 0 && snapshot?.phase !== "running") {
       void removeSelected();
     }
+  });
+
+  printerSelect.addEventListener("change", () => {
+    void refreshCapabilities();
+    void syncActiveProfileSettings();
+  });
+  delayInput.addEventListener("change", () => void syncActiveProfileSettings());
+  copiesInput.addEventListener("change", () => void syncActiveProfileSettings());
+  continueCheckbox.addEventListener("change", () => void syncActiveProfileSettings());
+  recursiveCheckbox.addEventListener("change", () => void syncActiveProfileSettings());
+
+  newProfileBtn.addEventListener("click", () => {
+    profileNameMode = "create";
+    profileNameModalTitle.textContent = "New Profile";
+    profileNameInput.value = "";
+    profileDupWrap.hidden = false;
+    profileNameSave.textContent = "Create";
+    profileNameModal.hidden = false;
+    profileNameInput.focus();
+  });
+  renameProfileBtn.addEventListener("click", () => {
+    const prof = activeProfileSummary();
+    if (!prof) return;
+    profileNameMode = "rename";
+    profileNameModalTitle.textContent = "Rename Profile";
+    profileNameInput.value = prof.name;
+    profileDupWrap.hidden = true;
+    profileNameSave.textContent = "Rename";
+    profileNameModal.hidden = false;
+    profileNameInput.focus();
+  });
+  profileNameClose.addEventListener("click", () => {
+    profileNameModal.hidden = true;
+  });
+  profileNameCancel.addEventListener("click", () => {
+    profileNameModal.hidden = true;
+  });
+  profileNameSave.addEventListener("click", () => {
+    const name = profileNameInput.value.trim();
+    if (!name) {
+      showNotice("Enter a profile name.");
+      return;
+    }
+    profileNameModal.hidden = true;
+    void (async () => {
+      try {
+        if (profileNameMode === "create") {
+          profilesOverview = await invoke<ProfilesOverview>("create_profile", {
+            name,
+            duplicateFromActive: profileDupCheckbox.checked,
+          });
+          selectedIds.clear();
+          anchorId = null;
+          delayOverrides.clear();
+          styleOverrides.clear();
+          const nextProf = activeProfileSummary();
+          if (nextProf) applyProfileSummaryToSettings(nextProf);
+          render(await invoke<ProgressEvent>("get_snapshot"));
+        } else {
+          const prof = activeProfileSummary();
+          if (prof) {
+            profilesOverview = await invoke<ProfilesOverview>("rename_profile", {
+              profileId: prof.id,
+              name,
+            });
+          }
+        }
+        renderProfilesBar();
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  deleteProfileBtn.addEventListener("click", () => {
+    const prof = activeProfileSummary();
+    if (!prof) return;
+    void (async () => {
+      try {
+        profilesOverview = await invoke<ProfilesOverview>("delete_profile", { profileId: prof.id });
+        const nextProf = activeProfileSummary();
+        if (nextProf) applyProfileSummaryToSettings(nextProf);
+        render(await invoke<ProgressEvent>("get_snapshot"));
+        renderProfilesBar();
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  saveWorkspaceBtn.addEventListener("click", () => {
+    const prof = activeProfileSummary();
+    if (!prof) return;
+    void (async () => {
+      try {
+        await syncActiveProfileSettings();
+        const path = await save({
+          defaultPath: `${prof.name.replace(/[^a-z0-9_-]/gi, "_")}.kofiprofile.json`,
+          filters: [{ name: "KofiPrint Profile", extensions: ["json"] }],
+        });
+        if (typeof path !== "string") return;
+        await invoke("export_workspace_profile", { profileId: prof.id, path });
+        showNotice(`Profile "${prof.name}" saved to ${path}`);
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  openWorkspaceBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const selected = await open({
+          multiple: false,
+          directory: false,
+          filters: [{ name: "KofiPrint Profile", extensions: ["json"] }],
+        });
+        if (typeof selected !== "string") return;
+        profilesOverview = await invoke<ProfilesOverview>("import_workspace_profile", {
+          path: selected,
+        });
+        const nextProf = activeProfileSummary();
+        if (nextProf) applyProfileSummaryToSettings(nextProf);
+        render(await invoke<ProgressEvent>("get_snapshot"));
+        renderProfilesBar();
+        showNotice(`Opened profile "${nextProf?.name ?? ""}"`);
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  orchestrateBtn.addEventListener("click", () => {
+    void syncActiveProfileSettings().then(() => {
+      renderProfilesModal();
+      profilesModal.hidden = false;
+    });
+  });
+  profilesModalClose.addEventListener("click", () => {
+    profilesModal.hidden = true;
+  });
+  profilesModalCancel.addEventListener("click", () => {
+    profilesModal.hidden = true;
+  });
+  multiPrinterModeSelect.addEventListener("change", () => {
+    void invoke<ProfilesOverview>("set_multi_printer_mode", {
+      mode: multiPrinterModeSelect.value as MultiPrinterMode,
+    })
+      .then((ov) => {
+        profilesOverview = ov;
+        renderProfilesModal();
+      })
+      .catch((err) => showNotice(errorMessage(err)));
+  });
+  startAllProfilesBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        profilesOverview = await invoke<ProfilesOverview>("start_all_profiles", {
+          pageSize: localePageSize(),
+        });
+        profilesModal.hidden = true;
+        renderProfilesBar();
+        render(await invoke<ProgressEvent>("get_snapshot"));
+        showNotice("Started all queued profiles.");
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
   });
 
   void loadWarnings();

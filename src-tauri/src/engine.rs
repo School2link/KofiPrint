@@ -34,6 +34,7 @@ pub struct BatchEngine<B: PrintBackend> {
     control_rx: mpsc::UnboundedReceiver<ControlCommand>,
     control_open: bool,
     on_event: EventSink,
+    on_persist: Option<Arc<dyn Fn() + Send + Sync>>,
     paused: bool,
     cancel_requested: bool,
     reset_requested: bool,
@@ -53,10 +54,22 @@ impl<B: PrintBackend> BatchEngine<B> {
             control_rx,
             control_open: true,
             on_event,
+            on_persist: None,
             paused: false,
             cancel_requested: false,
             reset_requested: false,
             skip_requested: false,
+        }
+    }
+
+    pub fn with_persist(mut self, persist: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_persist = Some(persist);
+        self
+    }
+
+    fn persist(&self) {
+        if let Some(cb) = &self.on_persist {
+            cb();
         }
     }
 
@@ -400,10 +413,9 @@ impl<B: PrintBackend> BatchEngine<B> {
         let temp_path = temp_dir.path().to_path_buf();
         let timing = config.timing.clone();
 
-        let job_ids: Vec<String> = self.with_state(|s| {
+        self.with_state(|s| {
             s.phase = BatchPhase::Running;
             s.is_paused = false;
-            s.jobs.iter().map(|j| j.id.clone()).collect()
         });
         self.paused = false;
         self.cancel_requested = false;
@@ -412,9 +424,10 @@ impl<B: PrintBackend> BatchEngine<B> {
         self.emit(None, None, Some("Batch started".to_string()));
 
         let mut cancelled = false;
+        let mut index = 0usize;
 
-        'outer: for (index, job_id) in job_ids.iter().enumerate() {
-            if self.paused && self.wait_while_paused(Some(job_id.clone())).await {
+        'outer: loop {
+            if self.paused && self.wait_while_paused(None).await {
                 cancelled = true;
                 break;
             }
@@ -423,12 +436,17 @@ impl<B: PrintBackend> BatchEngine<B> {
                 break;
             }
 
-            let Some(job) = self.get_job(job_id) else {
-                continue;
+            let Some(job) = self.with_state(|s| {
+                s.jobs.iter().find(|j| j.status == JobStatus::Queued).cloned()
+            }) else {
+                break;
             };
+            let job_id_owned = job.id.clone();
+            let job_id = job_id_owned.as_str();
+            index += 1;
+
             let effective_style = merge_print_style(&job.print_style, &config.default_style);
             let resolved_style = resolve_print_style(&job.print_style, &config.default_style);
-            let is_last = index + 1 == job_ids.len();
 
             // --- Converting -------------------------------------------------
             self.set_status(job_id, JobStatus::Converting);
@@ -451,6 +469,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                     self.set_failed(job_id, e.to_string());
                     self.emit(Some(job_id.clone()), None, Some(format!("Failed: {e}")));
                     self.apply_post_processing(&job, false, &config).await;
+                    self.persist();
                     if !timing.continue_on_error {
                         cancelled = true;
                         break 'outer;
@@ -482,6 +501,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                     self.set_failed(job_id, e.to_string());
                     self.emit(Some(job_id.clone()), None, Some(format!("Failed: {e}")));
                     self.apply_post_processing(&job, false, &config).await;
+                    self.persist();
                     if !timing.continue_on_error {
                         cancelled = true;
                         break 'outer;
@@ -519,6 +539,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                     self.set_failed(job_id, e.to_string());
                     self.emit(Some(job_id.clone()), None, Some(format!("Failed: {e}")));
                     self.apply_post_processing(&job, false, &config).await;
+                    self.persist();
                     if !timing.continue_on_error {
                         cancelled = true;
                         break 'outer;
@@ -529,6 +550,9 @@ impl<B: PrintBackend> BatchEngine<B> {
             }
 
             // --- Cooldown ---------------------------------------------------
+            let is_last = !self.with_state(|s| {
+                s.jobs.iter().any(|j| j.id != job_id && j.status == JobStatus::Queued)
+            });
             let delay = job.per_job_delay_secs.unwrap_or(timing.post_job_delay_secs);
             let skipped = self.skip_requested;
             self.skip_requested = false;
@@ -537,6 +561,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                 if self.run_cooldown(job_id, delay).await {
                     // Job physically printed; only its cooldown was cancelled.
                     self.set_status(job_id, JobStatus::Completed);
+                    self.persist();
                     cancelled = true;
                     break 'outer;
                 }
@@ -544,6 +569,7 @@ impl<B: PrintBackend> BatchEngine<B> {
 
             self.set_status(job_id, JobStatus::Completed);
             self.apply_post_processing(&job, true, &config).await;
+            self.persist();
             let (completed, total) =
                 self.with_state(|s| (s.jobs.iter().filter(|j| j.status == JobStatus::Completed).count(), s.jobs.len()));
             self.emit(
@@ -639,6 +665,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                     job.spool_job_id = None;
                 }
             });
+            self.persist();
             self.emit(None, None, Some("Batch reset — all files queued".to_string()));
             return Ok(());
         }
@@ -657,6 +684,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                 BatchPhase::Done
             };
         });
+        self.persist();
         self.emit(
             None,
             None,
