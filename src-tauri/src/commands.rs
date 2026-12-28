@@ -1208,6 +1208,9 @@ pub fn set_jobs_status(
                         job.error = Some("marked as cancelled by user".to_string());
                     }
                 }
+                JobStatus::Converting | JobStatus::Spooling | JobStatus::WaitingCooldown => {
+                    unreachable!("set_jobs_status only accepts user-facing statuses")
+                }
             }
             changed += 1;
         }
