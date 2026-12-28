@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::error::{AppError, AppResult};
-use crate::models::PrinterInfo;
+use crate::models::{PrinterCapabilities, PrinterInfo, ResolvedPrintStyle};
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -27,7 +27,7 @@ impl PrintBackend for PlatformBackend {
     async fn submit_pdf(
         &self,
         _printer: &str,
-        _copies: u32,
+        _style: &ResolvedPrintStyle,
         _pdf_path: &Path,
     ) -> AppResult<SubmittedJob> {
         Err(AppError::msg("printing is only supported on Windows and Linux"))
@@ -44,12 +44,25 @@ impl PrintBackend for PlatformBackend {
 pub struct SubmittedJob {
     pub id: Option<String>,
     pub document_name: String,
+    /// Non‑fatal dispatch caveat (e.g. style ignored by the fallback path).
+    pub warning: Option<String>,
 }
 
 pub trait PrintBackend: Send + Sync {
     async fn list_printers(&self) -> AppResult<Vec<PrinterInfo>>;
-    async fn submit_pdf(&self, printer: &str, copies: u32, pdf_path: &Path) -> AppResult<SubmittedJob>;
+    async fn submit_pdf(
+        &self,
+        printer: &str,
+        style: &ResolvedPrintStyle,
+        pdf_path: &Path,
+    ) -> AppResult<SubmittedJob>;
     async fn is_job_active(&self, printer: &str, job: &SubmittedJob) -> AppResult<bool>;
+
+    /// Best‑effort capability discovery. Default: unknown (empty lists),
+    /// which the UI treats as "allow everything".
+    async fn capabilities(&self, _printer: &str) -> AppResult<PrinterCapabilities> {
+        Ok(PrinterCapabilities::default())
+    }
 
     /// Poll until the job leaves the active spooling/printing states.
     ///

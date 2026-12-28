@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { readText } from "@tauri-apps/plugin-clipboard-manager";
 
+// --- Types mirroring src-tauri/src/models.rs -------------------------------
 type JobStatus =
   | "queued"
   | "converting"
@@ -11,6 +13,79 @@ type JobStatus =
   | "completed"
   | "failed"
   | "cancelled";
+
+type ColorMode = "as_in_printer" | "color" | "monochrome";
+type DuplexMode = "as_in_printer" | "simplex" | "long_edge" | "short_edge";
+type PaperChoice =
+  | "as_in_printer"
+  | "auto"
+  | "a4"
+  | "letter"
+  | "legal"
+  | "a3"
+  | "a5"
+  | "tabloid";
+type OrientationMode = "as_in_document" | "as_in_printer" | "portrait" | "landscape";
+type ScaleMode = "as_in_printer" | "fit" | "shrink" | "original" | "fill";
+type Collation = "as_in_printer" | "by_documents" | "by_pages";
+type OddEven = "all" | "odd" | "even";
+type LayoutMode = "normal" | "n_up" | "booklet";
+type BookletBinding = "left" | "right";
+type CoverPageMode = "none" | "blank" | "filename";
+type PostAction = "none" | "copy" | "move" | "delete";
+
+interface PrintStyle {
+  copies: number | null;
+  collation: Collation;
+  color: ColorMode;
+  duplex: DuplexMode;
+  paper: PaperChoice;
+  tray: string | null;
+  orientation: OrientationMode;
+  scale: ScaleMode;
+  page_range: string;
+  odd_even: OddEven;
+  reverse_pages: boolean;
+  skip_repeated_pages: boolean;
+  layout: LayoutMode;
+  layout_cols: number;
+  layout_rows: number;
+  booklet_binding: BookletBinding;
+  cover_page: CoverPageMode;
+}
+
+interface PostProcessingSettings {
+  success: PostAction;
+  failure: PostAction;
+  target_dir: string | null;
+  suffix_printed: boolean;
+}
+
+interface TimingConfig {
+  post_job_delay_secs: number;
+  poll_interval_ms: number;
+  job_timeout_secs: number;
+  continue_on_error: boolean;
+}
+
+interface AppSettings {
+  version: number;
+  timing: TimingConfig;
+  default_style: PrintStyle;
+  last_printer: string | null;
+  recursive_folders: boolean;
+  report_page: boolean;
+  post_processing: PostProcessingSettings;
+}
+
+interface FileMetadata {
+  file_size_bytes: number;
+  page_count: number | null;
+  page_width_mm: number | null;
+  page_height_mm: number | null;
+  image_width_px: number | null;
+  image_height_px: number | null;
+}
 
 interface PrintJob {
   id: string;
@@ -21,6 +96,9 @@ interface PrintJob {
   per_job_delay_secs: number | null;
   spool_job_id: string | null;
   error: string | null;
+  warning: string | null;
+  metadata: FileMetadata;
+  print_style: PrintStyle;
 }
 
 interface ProgressEvent {
@@ -45,6 +123,15 @@ interface PrinterInfo {
   status: string;
 }
 
+interface PrinterCapabilities {
+  printer: string;
+  duplex: string[];
+  color_modes: string[];
+  paper_sizes: string[];
+  trays: string[];
+}
+
+// --- Element refs ------------------------------------------------------------
 const $ = <T extends HTMLElement>(id: string): T => {
   const el = document.getElementById(id);
   if (!el) throw new Error(`missing element #${id}`);
@@ -56,26 +143,121 @@ const refreshPrintersBtn = $<HTMLButtonElement>("refreshPrintersBtn");
 const delayInput = $<HTMLInputElement>("delayInput");
 const copiesInput = $<HTMLInputElement>("copiesInput");
 const continueCheckbox = $<HTMLInputElement>("continueCheckbox");
+const settingsBtn = $<HTMLButtonElement>("settingsBtn");
 const warningsEl = $<HTMLDivElement>("warnings");
 const noticeEl = $<HTMLDivElement>("notice");
 const dropzoneEl = $<HTMLDivElement>("dropzone");
 const addFilesBtn = $<HTMLButtonElement>("addFilesBtn");
 const addFolderBtn = $<HTMLButtonElement>("addFolderBtn");
+const pasteBtn = $<HTMLButtonElement>("pasteBtn");
+const importListBtn = $<HTMLButtonElement>("importListBtn");
+const exportListBtn = $<HTMLButtonElement>("exportListBtn");
+const recursiveCheckbox = $<HTMLInputElement>("recursiveCheckbox");
 const clearBtn = $<HTMLButtonElement>("clearBtn");
+const bulkBar = $<HTMLDivElement>("bulkBar");
+const bulkText = $<HTMLSpanElement>("bulkText");
+const bulkStyleBtn = $<HTMLButtonElement>("bulkStyleBtn");
+const bulkMoveUpBtn = $<HTMLButtonElement>("bulkMoveUpBtn");
+const bulkMoveDownBtn = $<HTMLButtonElement>("bulkMoveDownBtn");
+const bulkRemoveBtn = $<HTMLButtonElement>("bulkRemoveBtn");
+const bulkClearBtn = $<HTMLButtonElement>("bulkClearBtn");
 const queueBody = $<HTMLTableSectionElement>("queueBody");
 const queueEmptyEl = $<HTMLParagraphElement>("queueEmpty");
 const startBtn = $<HTMLButtonElement>("startBtn");
 const pauseBtn = $<HTMLButtonElement>("pauseBtn");
 const skipBtn = $<HTMLButtonElement>("skipBtn");
 const cancelBtn = $<HTMLButtonElement>("cancelBtn");
+const exportReportBtn = $<HTMLButtonElement>("exportReportBtn");
 const progressTrack = $<HTMLDivElement>("progressTrack");
 const progressFill = $<HTMLDivElement>("progressFill");
 const progressText = $<HTMLParagraphElement>("progressText");
 const messageText = $<HTMLParagraphElement>("messageText");
+const styleModal = $<HTMLDivElement>("styleModal");
+const styleModalTitle = $<HTMLHeadingElement>("styleModalTitle");
+const styleModalClose = $<HTMLButtonElement>("styleModalClose");
+const styleFormContainer = $<HTMLDivElement>("styleFormContainer");
+const styleSummaryEl = $<HTMLParagraphElement>("styleSummary");
+const styleCapsNote = $<HTMLParagraphElement>("styleCapsNote");
+const styleCancelBtn = $<HTMLButtonElement>("styleCancelBtn");
+const styleSaveBtn = $<HTMLButtonElement>("styleSaveBtn");
+const settingsModal = $<HTMLDivElement>("settingsModal");
+const settingsClose = $<HTMLButtonElement>("settingsClose");
+const settingsStyleContainer = $<HTMLDivElement>("settingsStyleContainer");
+const setDelay = $<HTMLInputElement>("setDelay");
+const setPoll = $<HTMLInputElement>("setPoll");
+const setTimeoutInput = $<HTMLInputElement>("setTimeout");
+const setContinue = $<HTMLInputElement>("setContinue");
+const setRecursive = $<HTMLInputElement>("setRecursive");
+const setReport = $<HTMLInputElement>("setReport");
+const setPostSuccess = $<HTMLSelectElement>("setPostSuccess");
+const setPostFailure = $<HTMLSelectElement>("setPostFailure");
+const setPostTarget = $<HTMLInputElement>("setPostTarget");
+const setPostTargetBtn = $<HTMLButtonElement>("setPostTargetBtn");
+const setPostSuffix = $<HTMLInputElement>("setPostSuffix");
+const settingsExportBtn = $<HTMLButtonElement>("settingsExportBtn");
+const settingsImportBtn = $<HTMLButtonElement>("settingsImportBtn");
+const settingsResetBtn = $<HTMLButtonElement>("settingsResetBtn");
+const settingsCancelBtn = $<HTMLButtonElement>("settingsCancelBtn");
+const settingsSaveBtn = $<HTMLButtonElement>("settingsSaveBtn");
 
+// --- State -------------------------------------------------------------------
 let snapshot: ProgressEvent | null = null;
-/** Per-job delay edits made in the UI, keyed by job id. `null` = inherit global. */
+let settings: AppSettings = defaultSettings();
+let capabilities: PrinterCapabilities | null = null;
 const delayOverrides = new Map<string, number | null>();
+const styleOverrides = new Map<string, PrintStyle>();
+const selectedIds = new Set<string>();
+let anchorId: string | null = null;
+let editorJobIds: string[] = [];
+let editorForm: StyleForm | null = null;
+let settingsForm: StyleForm | null = null;
+let modalSettings: AppSettings = defaultSettings();
+
+const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+function defaultStyle(): PrintStyle {
+  return {
+    copies: null,
+    collation: "as_in_printer",
+    color: "as_in_printer",
+    duplex: "as_in_printer",
+    paper: "as_in_printer",
+    tray: null,
+    orientation: "as_in_document",
+    scale: "as_in_printer",
+    page_range: "",
+    odd_even: "all",
+    reverse_pages: false,
+    skip_repeated_pages: false,
+    layout: "normal",
+    layout_cols: 2,
+    layout_rows: 2,
+    booklet_binding: "left",
+    cover_page: "none",
+  };
+}
+
+function defaultSettings(): AppSettings {
+  return {
+    version: 1,
+    timing: {
+      post_job_delay_secs: 5,
+      poll_interval_ms: 1000,
+      job_timeout_secs: 600,
+      continue_on_error: true,
+    },
+    default_style: { ...defaultStyle(), copies: 1 },
+    last_printer: null,
+    recursive_folders: false,
+    report_page: false,
+    post_processing: {
+      success: "none",
+      failure: "none",
+      target_dir: null,
+      suffix_printed: false,
+    },
+  };
+}
 
 const STATUS_LABELS: Record<JobStatus, string> = {
   queued: "Queued",
@@ -85,6 +267,31 @@ const STATUS_LABELS: Record<JobStatus, string> = {
   completed: "Completed",
   failed: "Failed",
   cancelled: "Cancelled",
+};
+
+const DUPLEX_LABELS: Record<string, string> = {
+  simplex: "Single-sided",
+  long_edge: "Duplex (long edge)",
+  short_edge: "Duplex (short edge)",
+};
+const COLOR_LABELS: Record<string, string> = {
+  color: "Colour",
+  monochrome: "B&W",
+};
+const PAPER_LABELS: Record<string, string> = {
+  auto: "Paper: auto",
+  a4: "A4",
+  letter: "Letter",
+  legal: "Legal",
+  a3: "A3",
+  a5: "A5",
+  tabloid: "Tabloid",
+};
+const SCALE_LABELS: Record<string, string> = {
+  fit: "Fit to page",
+  shrink: "Shrink to fit",
+  original: "Actual size",
+  fill: "Fill page",
 };
 
 function showNotice(text: string | null): void {
@@ -117,6 +324,407 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function orientationOf(job: PrintJob): string | null {
+  const m = job.metadata;
+  if (m.page_width_mm !== null && m.page_height_mm !== null) {
+    return m.page_width_mm > m.page_height_mm ? "Landscape" : "Portrait";
+  }
+  if (m.image_width_px !== null && m.image_height_px !== null) {
+    return m.image_width_px > m.image_height_px ? "Landscape" : "Portrait";
+  }
+  return null;
+}
+
+/** Human summary of the effective style for display (not backend resolution). */
+function summarizeStyle(style: PrintStyle, fallback: PrintStyle): string {
+  const tokens: string[] = [];
+  const copies = style.copies ?? fallback.copies ?? 1;
+  if (copies > 1) {
+    tokens.push(`${copies} copies`);
+    const collation = style.collation !== "as_in_printer" ? style.collation : fallback.collation;
+    if (collation === "by_pages") tokens.push("collated by page");
+    else if (collation === "by_documents") tokens.push("collated by document");
+  }
+  const duplex = style.duplex !== "as_in_printer" ? style.duplex : fallback.duplex;
+  if (duplex !== "as_in_printer") tokens.push(DUPLEX_LABELS[duplex] ?? duplex);
+  const color = style.color !== "as_in_printer" ? style.color : fallback.color;
+  if (color !== "as_in_printer") tokens.push(COLOR_LABELS[color] ?? color);
+  const paper = style.paper !== "as_in_printer" ? style.paper : fallback.paper;
+  if (paper !== "as_in_printer") tokens.push(PAPER_LABELS[paper] ?? paper);
+  const tray = style.tray ?? fallback.tray;
+  if (tray) tokens.push(`Tray: ${tray}`);
+  const orientation =
+    style.orientation !== "as_in_document" ? style.orientation : fallback.orientation;
+  if (orientation === "portrait" || orientation === "landscape") {
+    tokens.push(orientation === "portrait" ? "Portrait" : "Landscape");
+  }
+  const scale = style.scale !== "as_in_printer" ? style.scale : fallback.scale;
+  if (scale !== "as_in_printer") tokens.push(SCALE_LABELS[scale] ?? scale);
+  if (style.page_range.trim()) tokens.push(`pp. ${style.page_range.trim()}`);
+  if (style.odd_even !== "all") tokens.push(style.odd_even === "odd" ? "Odd pages" : "Even pages");
+  if (style.reverse_pages) tokens.push("Reverse order");
+  if (style.layout === "booklet") tokens.push("Booklet");
+  else if (style.layout === "n_up") tokens.push(`${style.layout_cols}×${style.layout_rows} per sheet`);
+  if (style.cover_page === "blank") tokens.push("Blank cover");
+  else if (style.cover_page === "filename") tokens.push("Filename cover");
+  return tokens.length > 0 ? tokens.join(" · ") : "Default style";
+}
+
+function jobStyle(job: PrintJob): PrintStyle {
+  return styleOverrides.get(job.id) ?? job.print_style;
+}
+
+function unsupportedNotes(style: PrintStyle): string[] {
+  if (!capabilities) return [];
+  const notes: string[] = [];
+  const check = (label: string, token: string, supported: string[]) => {
+    if (supported.length > 0 && !supported.includes(token)) {
+      notes.push(`${label} is not supported by "${capabilities?.printer}" — the printer default will be used`);
+    }
+  };
+  if (style.duplex === "long_edge") check("Duplex (long edge)", "long-edge", capabilities.duplex);
+  if (style.duplex === "short_edge") check("Duplex (short edge)", "short-edge", capabilities.duplex);
+  if (style.duplex === "simplex") check("Single-sided", "simplex", capabilities.duplex);
+  if (style.color !== "as_in_printer") check(style.color === "color" ? "Colour" : "B&W", style.color, capabilities.color_modes);
+  if (style.paper !== "as_in_printer" && style.paper !== "auto") {
+    check(`Paper ${PAPER_LABELS[style.paper] ?? style.paper}`, style.paper, capabilities.paper_sizes);
+  }
+  if (style.tray && capabilities.trays.length > 0 && !capabilities.trays.includes(style.tray)) {
+    check(`Tray ${style.tray}`, style.tray, capabilities.trays);
+  }
+  return notes;
+}
+
+// --- Print style form builder -------------------------------------------------
+interface StyleForm {
+  read: () => PrintStyle;
+  refreshCaps: (caps: PrinterCapabilities | null) => void;
+}
+
+function createStyleForm(
+  container: HTMLElement,
+  initial: PrintStyle,
+  caps: PrinterCapabilities | null,
+  onChange: () => void,
+): StyleForm {
+  container.replaceChildren();
+  const grid = document.createElement("div");
+  grid.className = "form-grid";
+  container.appendChild(grid);
+
+  const makeSelect = (
+    label: string,
+    options: Array<[string, string]>,
+    value: string,
+  ): HTMLSelectElement => {
+    const wrap = document.createElement("label");
+    wrap.className = "field";
+    const span = document.createElement("span");
+    span.textContent = label;
+    const select = document.createElement("select");
+    for (const [v, text] of options) {
+      const option = document.createElement("option");
+      option.value = v;
+      option.textContent = text;
+      select.appendChild(option);
+    }
+    select.value = value;
+    wrap.append(span, select);
+    grid.appendChild(wrap);
+    return select;
+  };
+
+  const makeNumber = (
+    label: string,
+    value: string,
+    placeholder: string,
+    min: string,
+  ): HTMLInputElement => {
+    const wrap = document.createElement("label");
+    wrap.className = "field";
+    const span = document.createElement("span");
+    span.textContent = label;
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = min;
+    input.placeholder = placeholder;
+    input.value = value;
+    wrap.append(span, input);
+    grid.appendChild(wrap);
+    return input;
+  };
+
+  const makeText = (label: string, value: string, placeholder: string): HTMLInputElement => {
+    const wrap = document.createElement("label");
+    wrap.className = "field";
+    const span = document.createElement("span");
+    span.textContent = label;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.placeholder = placeholder;
+    input.value = value;
+    wrap.append(span, input);
+    grid.appendChild(wrap);
+    return input;
+  };
+
+  const makeCheckbox = (label: string, checked: boolean): HTMLInputElement => {
+    const wrap = document.createElement("label");
+    wrap.className = "field checkbox inline";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = checked;
+    const span = document.createElement("span");
+    span.textContent = label;
+    wrap.append(input, span);
+    grid.appendChild(wrap);
+    return input;
+  };
+
+  const copiesInput = makeNumber("Copies (blank = inherit)", initial.copies?.toString() ?? "", "Inherit", "1");
+  const collationSel = makeSelect(
+    "Collation",
+    [
+      ["as_in_printer", "As in printer"],
+      ["by_documents", "By documents (all copies of doc 1, then doc 2…)"],
+      ["by_pages", "By pages (page 1 of every copy, then page 2…)"],
+    ],
+    initial.collation,
+  );
+  const colorSel = makeSelect(
+    "Colour",
+    [
+      ["as_in_printer", "As in printer"],
+      ["color", "Colour"],
+      ["monochrome", "Black & white"],
+    ],
+    initial.color,
+  );
+  const duplexSel = makeSelect(
+    "Sides",
+    [
+      ["as_in_printer", "As in printer"],
+      ["simplex", "Single-sided"],
+      ["long_edge", "Double-sided (long-edge binding)"],
+      ["short_edge", "Double-sided (short-edge binding)"],
+    ],
+    initial.duplex,
+  );
+  const paperSel = makeSelect(
+    "Paper size",
+    [
+      ["as_in_printer", "As in printer"],
+      ["auto", "Auto (match document)"],
+      ["a4", "A4"],
+      ["letter", "Letter"],
+      ["legal", "Legal"],
+      ["a3", "A3"],
+      ["a5", "A5"],
+      ["tabloid", "Tabloid"],
+    ],
+    initial.paper,
+  );
+  const traySel = makeSelect("Paper tray", [["", "As in printer"]], initial.tray ?? "");
+  let traySelectEl: HTMLSelectElement = traySel;
+  const orientationSel = makeSelect(
+    "Orientation",
+    [
+      ["as_in_document", "As in document"],
+      ["as_in_printer", "As in printer"],
+      ["portrait", "Portrait"],
+      ["landscape", "Landscape"],
+    ],
+    initial.orientation,
+  );
+  const scaleSel = makeSelect(
+    "Scaling",
+    [
+      ["as_in_printer", "As in printer"],
+      ["fit", "Fit to page"],
+      ["shrink", "Shrink if larger"],
+      ["original", "Actual size"],
+      ["fill", "Fill page"],
+    ],
+    initial.scale,
+  );
+  const rangeInput = makeText("Page range", initial.page_range, "All pages (e.g. 1,3-5,last)");
+  const oddEvenSel = makeSelect(
+    "Pages",
+    [
+      ["all", "All pages"],
+      ["odd", "Odd pages only"],
+      ["even", "Even pages only"],
+    ],
+    initial.odd_even,
+  );
+  const reverseCb = makeCheckbox("Reverse page order", initial.reverse_pages);
+  const skipRepeatedCb = makeCheckbox("Skip repeated pages", initial.skip_repeated_pages);
+  const layoutSel = makeSelect(
+    "Layout",
+    [
+      ["normal", "Normal (1 page per sheet)"],
+      ["n_up", "Multiple pages per sheet"],
+      ["booklet", "Booklet"],
+    ],
+    initial.layout,
+  );
+
+  // N-up grid fields
+  const layoutWrap = document.createElement("div");
+  layoutWrap.className = "form-grid layout-fields";
+  grid.appendChild(layoutWrap);
+  const subField = (parent: HTMLElement, label: string, control: HTMLElement): void => {
+    const wrap = document.createElement("label");
+    wrap.className = "field";
+    const span = document.createElement("span");
+    span.textContent = label;
+    wrap.append(span, control);
+    parent.appendChild(wrap);
+  };
+  const colsInput = document.createElement("input");
+  colsInput.type = "number";
+  colsInput.min = "1";
+  colsInput.max = "8";
+  colsInput.value = String(initial.layout_cols);
+  subField(layoutWrap, "Pages across", colsInput);
+  const rowsInput = document.createElement("input");
+  rowsInput.type = "number";
+  rowsInput.min = "1";
+  rowsInput.max = "8";
+  rowsInput.value = String(initial.layout_rows);
+  subField(layoutWrap, "Pages down", rowsInput);
+  const bindingSel = document.createElement("select");
+  for (const [v, t] of [
+    ["left", "Left binding"],
+    ["right", "Right binding"],
+  ] as Array<[string, string]>) {
+    const option = document.createElement("option");
+    option.value = v;
+    option.textContent = t;
+    bindingSel.appendChild(option);
+  }
+  bindingSel.value = initial.booklet_binding;
+  subField(layoutWrap, "Booklet binding", bindingSel);
+
+  const coverSel = makeSelect(
+    "Cover page",
+    [
+      ["none", "None"],
+      ["blank", "Blank sheet before each document"],
+      ["filename", "Filename slip sheet before each document"],
+    ],
+    initial.cover_page,
+  );
+
+  const updateLayoutVisibility = (): void => {
+    layoutWrap.hidden = layoutSel.value !== "n_up" && layoutSel.value !== "booklet";
+    colsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
+    rowsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
+    bindingSel.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value !== "booklet");
+  };
+  layoutSel.addEventListener("change", updateLayoutVisibility);
+  updateLayoutVisibility();
+
+  const disableUnsupported = (
+    select: HTMLSelectElement,
+    tokenOf: (value: string) => string | null,
+    supported: string[],
+  ): void => {
+    if (supported.length === 0) return;
+    for (const option of Array.from(select.options)) {
+      if (option.value === select.value) {
+        option.disabled = false;
+        continue;
+      }
+      const token = tokenOf(option.value);
+      option.disabled = token !== null && !supported.includes(token);
+    }
+  };
+
+  const refreshCaps = (current: PrinterCapabilities | null): void => {
+    // Rebuild tray options from capabilities (keep current selection).
+    const currentTray = traySelectEl.value;
+    const fresh = document.createElement("select");
+    fresh.setAttribute("aria-label", "Paper tray");
+    const noneOpt = document.createElement("option");
+    noneOpt.value = "";
+    noneOpt.textContent = "As in printer";
+    fresh.appendChild(noneOpt);
+    for (const tray of current?.trays ?? []) {
+      const option = document.createElement("option");
+      option.value = tray;
+      option.textContent = tray;
+      fresh.appendChild(option);
+    }
+    if (currentTray && !(current?.trays ?? []).includes(currentTray)) {
+      const option = document.createElement("option");
+      option.value = currentTray;
+      option.textContent = `${currentTray} (not on this printer)`;
+      option.disabled = true;
+      fresh.appendChild(option);
+    }
+    fresh.value = currentTray;
+    fresh.addEventListener("input", onChange);
+    fresh.addEventListener("change", onChange);
+    traySelectEl.replaceWith(fresh);
+    traySelectEl = fresh;
+    disableUnsupported(
+      duplexSel,
+      (v) =>
+        v === "simplex"
+          ? "simplex"
+          : v === "long_edge"
+            ? "long-edge"
+            : v === "short_edge"
+              ? "short-edge"
+              : null,
+      current?.duplex ?? [],
+    );
+    disableUnsupported(colorSel, (v) => (v === "as_in_printer" ? null : v), current?.color_modes ?? []);
+    disableUnsupported(paperSel, (v) => (v === "as_in_printer" || v === "auto" ? null : v), current?.paper_sizes ?? []);
+  };
+  refreshCaps(caps);
+
+  container.addEventListener("input", onChange);
+  container.addEventListener("change", onChange);
+
+  const read = (): PrintStyle => {
+    const trayValue = traySelectEl.value;
+    const copiesRaw = copiesInput.value.trim();
+    const copies = copiesRaw === "" ? null : Math.max(1, Number.parseInt(copiesRaw, 10) || 1);
+    const cols = Math.min(8, Math.max(1, Number.parseInt(colsInput.value, 10) || 2));
+    const rows = Math.min(8, Math.max(1, Number.parseInt(rowsInput.value, 10) || 2));
+    return {
+      copies,
+      collation: collationSel.value as Collation,
+      color: colorSel.value as ColorMode,
+      duplex: duplexSel.value as DuplexMode,
+      paper: paperSel.value as PaperChoice,
+      tray: trayValue === "" ? null : trayValue,
+      orientation: orientationSel.value as OrientationMode,
+      scale: scaleSel.value as ScaleMode,
+      page_range: rangeInput.value.trim(),
+      odd_even: oddEvenSel.value as OddEven,
+      reverse_pages: reverseCb.checked,
+      skip_repeated_pages: skipRepeatedCb.checked,
+      layout: layoutSel.value as LayoutMode,
+      layout_cols: cols,
+      layout_rows: rows,
+      booklet_binding: bindingSel.value as BookletBinding,
+      cover_page: coverSel.value as CoverPageMode,
+    };
+  };
+
+  return { read, refreshCaps };
+}
+
+// --- Printer / environment -----------------------------------------------------
 async function refreshPrinters(): Promise<void> {
   refreshPrintersBtn.disabled = true;
   try {
@@ -133,19 +741,21 @@ async function refreshPrinters(): Promise<void> {
     for (const printer of printers) {
       const option = document.createElement("option");
       option.value = printer.name;
-      option.textContent = printer.is_default
-        ? `${printer.name} (default)`
-        : printer.name;
+      option.textContent = printer.is_default ? `${printer.name} (default)` : printer.name;
       option.title = `${printer.name} — ${printer.status}`;
       printerSelect.appendChild(option);
       if (printer.is_default) defaultName = printer.name;
     }
+    const remembered = settings.last_printer;
     if (previous && printers.some((p) => p.name === previous)) {
       printerSelect.value = previous;
+    } else if (remembered && printers.some((p) => p.name === remembered)) {
+      printerSelect.value = remembered;
     } else if (defaultName) {
       printerSelect.value = defaultName;
     }
     showNotice(null);
+    await refreshCapabilities();
   } catch (err) {
     showNotice(`Could not list printers: ${errorMessage(err)}`);
   } finally {
@@ -153,32 +763,148 @@ async function refreshPrinters(): Promise<void> {
   }
 }
 
+async function refreshCapabilities(): Promise<void> {
+  const name = printerSelect.value;
+  if (!name) {
+    capabilities = null;
+    return;
+  }
+  try {
+    capabilities = await invoke<PrinterCapabilities>("get_printer_capabilities", { printer: name });
+  } catch {
+    capabilities = null;
+  }
+  editorForm?.refreshCaps(capabilities);
+  settingsForm?.refreshCaps(capabilities);
+}
+
 async function loadWarnings(): Promise<void> {
   try {
-    const warnings = await invoke<string[]>("get_environment_warnings");
-    showWarnings(warnings);
+    showWarnings(await invoke<string[]>("get_environment_warnings"));
   } catch {
-    // Warnings are advisory; never block startup on them.
+    // Advisory only.
   }
 }
 
+// --- Settings ------------------------------------------------------------------
+function applySettingsToTopbar(): void {
+  delayInput.value = String(settings.timing.post_job_delay_secs);
+  copiesInput.value = String(settings.default_style.copies ?? 1);
+  continueCheckbox.checked = settings.timing.continue_on_error;
+  recursiveCheckbox.checked = settings.recursive_folders;
+}
+
+function syncTopbarInto(settingsObj: AppSettings): AppSettings {
+  const copy = clone(settingsObj);
+  copy.timing.post_job_delay_secs = Math.max(0, Number.parseInt(delayInput.value, 10) || 0);
+  copy.timing.continue_on_error = continueCheckbox.checked;
+  copy.default_style.copies = Math.max(1, Number.parseInt(copiesInput.value, 10) || 1);
+  copy.recursive_folders = recursiveCheckbox.checked;
+  if (printerSelect.value) copy.last_printer = printerSelect.value;
+  return copy;
+}
+
+function populateSettingsModal(): void {
+  setDelay.value = String(modalSettings.timing.post_job_delay_secs);
+  setPoll.value = String(modalSettings.timing.poll_interval_ms);
+  setTimeoutInput.value = String(modalSettings.timing.job_timeout_secs);
+  setContinue.checked = modalSettings.timing.continue_on_error;
+  setRecursive.checked = modalSettings.recursive_folders;
+  setReport.checked = modalSettings.report_page;
+  setPostSuccess.value = modalSettings.post_processing.success;
+  setPostFailure.value = modalSettings.post_processing.failure;
+  setPostTarget.value = modalSettings.post_processing.target_dir ?? "";
+  setPostSuffix.checked = modalSettings.post_processing.suffix_printed;
+  settingsForm = createStyleForm(settingsStyleContainer, clone(modalSettings.default_style), capabilities, () => {});
+}
+
+function gatherModalSettings(): AppSettings {
+  const gathered = clone(modalSettings);
+  gathered.timing.post_job_delay_secs = Math.max(0, Number.parseInt(setDelay.value, 10) || 0);
+  gathered.timing.poll_interval_ms = Math.max(100, Number.parseInt(setPoll.value, 10) || 1000);
+  gathered.timing.job_timeout_secs = Math.max(30, Number.parseInt(setTimeoutInput.value, 10) || 600);
+  gathered.timing.continue_on_error = setContinue.checked;
+  gathered.recursive_folders = setRecursive.checked;
+  gathered.report_page = setReport.checked;
+  gathered.post_processing = {
+    success: setPostSuccess.value as PostAction,
+    failure: setPostFailure.value as PostAction,
+    target_dir: setPostTarget.value.trim() === "" ? null : setPostTarget.value.trim(),
+    suffix_printed: setPostSuffix.checked,
+  };
+  if (settingsForm) {
+    gathered.default_style = settingsForm.read();
+    if (gathered.default_style.copies === null) gathered.default_style.copies = 1;
+  }
+  if (printerSelect.value) gathered.last_printer = printerSelect.value;
+  return gathered;
+}
+
+async function openSettings(): Promise<void> {
+  modalSettings = syncTopbarInto(settings);
+  populateSettingsModal();
+  settingsModal.hidden = false;
+  void refreshCapabilities();
+}
+
+// --- Style editor (per-file / bulk) --------------------------------------------
+function openStyleEditor(ids: string[]): void {
+  if (!snapshot || ids.length === 0) return;
+  const jobs = snapshot.jobs.filter((j) => ids.includes(j.id));
+  if (jobs.length === 0) return;
+  editorJobIds = ids;
+  const first = jobs[0];
+  const initial = clone(jobStyle(first));
+  styleModalTitle.textContent =
+    ids.length === 1 ? `Print style — ${first.file_name}` : `Print style — ${ids.length} files`;
+  const updateSummary = (): void => {
+    if (!editorForm) return;
+    const style = editorForm.read();
+    styleSummaryEl.textContent = `Effective: ${summarizeStyle(style, settings.default_style)}`;
+    const notes = unsupportedNotes(style);
+    styleCapsNote.hidden = notes.length === 0;
+    styleCapsNote.textContent = notes.join(". ");
+  };
+  editorForm = createStyleForm(styleFormContainer, initial, capabilities, updateSummary);
+  updateSummary();
+  styleModal.hidden = false;
+  void refreshCapabilities().then(() => editorForm?.refreshCaps(capabilities));
+}
+
+function closeStyleEditor(): void {
+  styleModal.hidden = true;
+  editorForm = null;
+  editorJobIds = [];
+}
+
+// --- Rendering ------------------------------------------------------------------
 function render(next: ProgressEvent): void {
   snapshot = next;
-  const running = next.phase === "running";
+  // Prune selection to jobs that still exist.
+  const existing = new Set(next.jobs.map((j) => j.id));
+  for (const id of Array.from(selectedIds)) {
+    if (!existing.has(id)) selectedIds.delete(id);
+  }
+  if (anchorId !== null && !existing.has(anchorId)) anchorId = null;
 
+  const running = next.phase === "running";
   startBtn.disabled = running || next.total === 0;
   pauseBtn.disabled = !running;
   pauseBtn.textContent = next.is_paused ? "Resume" : "Pause";
   skipBtn.disabled = !running || next.remaining_cooldown_secs === null;
   cancelBtn.disabled = !running;
+  exportReportBtn.disabled = running || next.total === 0;
 
   printerSelect.disabled = running;
   refreshPrintersBtn.disabled = running;
   delayInput.disabled = running;
   copiesInput.disabled = running;
   continueCheckbox.disabled = running;
+  recursiveCheckbox.disabled = running;
   addFilesBtn.disabled = running;
   addFolderBtn.disabled = running;
+  pasteBtn.disabled = running;
+  importListBtn.disabled = running;
   clearBtn.disabled = running || next.total === 0;
 
   const pct = next.total === 0 ? 0 : Math.round((next.completed / next.total) * 100);
@@ -199,6 +925,58 @@ function render(next: ProgressEvent): void {
   }
 
   renderQueue(next);
+  refreshSelectionUI();
+}
+
+function refreshSelectionUI(): void {
+  const running = snapshot?.phase === "running";
+  const count = selectedIds.size;
+  bulkBar.hidden = count === 0;
+  bulkText.textContent = `${count} selected`;
+  bulkStyleBtn.disabled = running || count === 0;
+  bulkMoveUpBtn.disabled = running || count === 0;
+  bulkMoveDownBtn.disabled = running || count === 0;
+  bulkRemoveBtn.disabled = running || count === 0;
+  bulkClearBtn.disabled = count === 0;
+  for (const row of Array.from(queueBody.querySelectorAll<HTMLTableRowElement>("tr[data-job-id]"))) {
+    const id = row.dataset.jobId ?? "";
+    row.classList.toggle("selected", selectedIds.has(id));
+    const box = row.querySelector<HTMLInputElement>("input.row-select");
+    if (box) box.checked = selectedIds.has(id);
+  }
+}
+
+function toggleSelection(id: string, index: number, evt: MouseEvent): void {
+  if (!snapshot) return;
+  if (evt.shiftKey && anchorId !== null) {
+    const anchorIndex = snapshot.jobs.findIndex((j) => j.id === anchorId);
+    if (anchorIndex >= 0) {
+      const [lo, hi] = anchorIndex < index ? [anchorIndex, index] : [index, anchorIndex];
+      selectedIds.clear();
+      for (let i = lo; i <= hi; i++) selectedIds.add(snapshot.jobs[i].id);
+      refreshSelectionUI();
+      return;
+    }
+  }
+  if (evt.ctrlKey || evt.metaKey) {
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+  } else if (evt.shiftKey) {
+    selectedIds.add(id);
+  } else {
+    selectedIds.clear();
+    selectedIds.add(id);
+  }
+  anchorId = id;
+  refreshSelectionUI();
+}
+
+async function openJob(id: string): Promise<void> {
+  try {
+    await invoke("open_job", { id });
+  } catch (err) {
+    showNotice(`Could not open file: ${errorMessage(err)}`);
+  }
 }
 
 function renderQueue(state: ProgressEvent): void {
@@ -208,29 +986,84 @@ function renderQueue(state: ProgressEvent): void {
 
   state.jobs.forEach((job, index) => {
     const row = document.createElement("tr");
+    row.dataset.jobId = job.id;
+    row.addEventListener("click", (evt) => {
+      if ((evt.target as HTMLElement).closest("button, input, select, textarea, a")) return;
+      toggleSelection(job.id, index, evt);
+    });
+
+    // Selection checkbox
+    const selectCell = document.createElement("td");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.className = "row-select";
+    box.checked = selectedIds.has(job.id);
+    box.disabled = running;
+    box.setAttribute("aria-label", `Select ${job.file_name}`);
+    box.addEventListener("change", () => {
+      if (box.checked) selectedIds.add(job.id);
+      else selectedIds.delete(job.id);
+      anchorId = job.id;
+      refreshSelectionUI();
+    });
+    selectCell.appendChild(box);
+    row.appendChild(selectCell);
 
     const orderCell = document.createElement("td");
     orderCell.textContent = String(index + 1);
     row.appendChild(orderCell);
 
+    // Filename + metadata subtext
     const nameCell = document.createElement("td");
-    const nameEl = document.createElement("div");
-    nameEl.className = "file-name";
-    nameEl.textContent = job.file_name;
-    nameEl.title = job.source_path;
-    nameCell.appendChild(nameEl);
+    const nameBtn = document.createElement("button");
+    nameBtn.type = "button";
+    nameBtn.className = "file-open";
+    nameBtn.textContent = job.file_name;
+    nameBtn.title = `Open ${job.source_path} with the default app`;
+    nameBtn.addEventListener("click", () => void openJob(job.id));
+    nameCell.appendChild(nameBtn);
+
+    const metaParts: string[] = [formatSize(job.metadata.file_size_bytes)];
+    const orient = orientationOf(job);
+    if (orient) metaParts.push(orient);
+    if (job.metadata.image_width_px && job.metadata.image_height_px) {
+      metaParts.push(`${job.metadata.image_width_px}×${job.metadata.image_height_px}px`);
+    }
+    const metaEl = document.createElement("div");
+    metaEl.className = "file-meta";
+    metaEl.textContent = metaParts.join(" · ");
+    nameCell.appendChild(metaEl);
+
     if (job.error) {
       const errorEl = document.createElement("div");
       errorEl.className = "file-error";
       errorEl.textContent = job.error;
       nameCell.appendChild(errorEl);
     }
+    if (job.warning) {
+      const warnEl = document.createElement("div");
+      warnEl.className = "file-warning";
+      warnEl.textContent = job.warning;
+      nameCell.appendChild(warnEl);
+    }
     row.appendChild(nameCell);
 
+    // Format / pages
     const formatCell = document.createElement("td");
-    formatCell.textContent = job.format.toUpperCase();
+    const pages = job.metadata.page_count;
+    formatCell.textContent =
+      pages !== null && (job.format === "pdf" || job.format === "docx")
+        ? `${job.format.toUpperCase()} · ${pages} pp`
+        : job.format.toUpperCase();
     row.appendChild(formatCell);
 
+    // Print style summary
+    const styleCell = document.createElement("td");
+    styleCell.className = "style-summary-cell";
+    styleCell.textContent = summarizeStyle(jobStyle(job), settings.default_style);
+    row.appendChild(styleCell);
+
+    // Delay override
     const delayCell = document.createElement("td");
     const delayField = document.createElement("input");
     delayField.type = "number";
@@ -257,6 +1090,7 @@ function renderQueue(state: ProgressEvent): void {
     delayCell.appendChild(delayField);
     row.appendChild(delayCell);
 
+    // Status badge
     const statusCell = document.createElement("td");
     const badge = document.createElement("span");
     badge.className = `badge ${job.status}`;
@@ -272,31 +1106,27 @@ function renderQueue(state: ProgressEvent): void {
     statusCell.appendChild(badge);
     row.appendChild(statusCell);
 
+    // Actions
     const actionsCell = document.createElement("td");
     const actions = document.createElement("span");
     actions.className = "row-actions";
-    const upBtn = document.createElement("button");
-    upBtn.type = "button";
-    upBtn.className = "small";
-    upBtn.textContent = "Up";
-    upBtn.disabled = running || index === 0;
-    upBtn.setAttribute("aria-label", `Move ${job.file_name} up`);
-    upBtn.addEventListener("click", () => void moveJob(job.id, "up"));
-    const downBtn = document.createElement("button");
-    downBtn.type = "button";
-    downBtn.className = "small";
-    downBtn.textContent = "Down";
-    downBtn.disabled = running || index === state.jobs.length - 1;
-    downBtn.setAttribute("aria-label", `Move ${job.file_name} down`);
-    downBtn.addEventListener("click", () => void moveJob(job.id, "down"));
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "small danger-ghost";
-    removeBtn.textContent = "Remove";
-    removeBtn.disabled = running;
-    removeBtn.setAttribute("aria-label", `Remove ${job.file_name}`);
-    removeBtn.addEventListener("click", () => void removeJob(job.id));
-    actions.append(upBtn, downBtn, removeBtn);
+    const mkBtn = (text: string, label: string, disabled: boolean, onclick: () => void, danger = false): HTMLButtonElement => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = danger ? "small danger-ghost" : "small";
+      btn.textContent = text;
+      btn.disabled = disabled;
+      btn.setAttribute("aria-label", label);
+      btn.addEventListener("click", onclick);
+      return btn;
+    };
+    actions.append(
+      mkBtn("Open", `Open ${job.file_name} with the default app`, false, () => void openJob(job.id)),
+      mkBtn("Style…", `Print style for ${job.file_name}`, running, () => openStyleEditor([job.id])),
+      mkBtn("Up", `Move ${job.file_name} up`, running || index === 0, () => void moveJob(job.id, "up")),
+      mkBtn("Down", `Move ${job.file_name} down`, running || index === state.jobs.length - 1, () => void moveJob(job.id, "down")),
+      mkBtn("Remove", `Remove ${job.file_name}`, running, () => void removeJob(job.id), true),
+    );
     actionsCell.appendChild(actions);
     row.appendChild(actionsCell);
 
@@ -312,10 +1142,36 @@ async function moveJob(id: string, direction: "up" | "down"): Promise<void> {
   }
 }
 
+async function moveSelected(direction: "up" | "down"): Promise<void> {
+  try {
+    render(await invoke<ProgressEvent>("move_jobs", { ids: Array.from(selectedIds), direction }));
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
 async function removeJob(id: string): Promise<void> {
   try {
     delayOverrides.delete(id);
+    styleOverrides.delete(id);
+    selectedIds.delete(id);
     render(await invoke<ProgressEvent>("remove_job", { id }));
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+async function removeSelected(): Promise<void> {
+  const ids = Array.from(selectedIds);
+  if (ids.length === 0) return;
+  try {
+    for (const id of ids) {
+      delayOverrides.delete(id);
+      styleOverrides.delete(id);
+    }
+    selectedIds.clear();
+    anchorId = null;
+    render(await invoke<ProgressEvent>("remove_jobs", { ids }));
   } catch (err) {
     showNotice(errorMessage(err));
   }
@@ -324,6 +1180,9 @@ async function removeJob(id: string): Promise<void> {
 async function clearQueue(): Promise<void> {
   try {
     delayOverrides.clear();
+    styleOverrides.clear();
+    selectedIds.clear();
+    anchorId = null;
     render(await invoke<ProgressEvent>("clear_jobs"));
   } catch (err) {
     showNotice(errorMessage(err));
@@ -342,7 +1201,12 @@ function applyAddResult(result: AddResult): void {
 async function addPaths(paths: string[]): Promise<void> {
   if (paths.length === 0) return;
   try {
-    applyAddResult(await invoke<AddResult>("add_files", { paths }));
+    applyAddResult(
+      await invoke<AddResult>("add_pasted_paths", {
+        paths,
+        recursive: recursiveCheckbox.checked,
+      }),
+    );
   } catch (err) {
     showNotice(errorMessage(err));
   }
@@ -353,16 +1217,10 @@ async function pickFiles(): Promise<void> {
     const selected = await open({
       multiple: true,
       directory: false,
-      filters: [
-        {
-          name: "Printable documents",
-          extensions: ["pdf", "docx", "png", "jpg", "jpeg"],
-        },
-      ],
+      filters: [{ name: "Printable documents", extensions: ["pdf", "docx", "png", "jpg", "jpeg"] }],
     });
     if (selected === null) return;
-    const paths = Array.isArray(selected) ? selected : [selected];
-    await addPaths(paths.filter((p): p is string => typeof p === "string"));
+    await addPaths(Array.isArray(selected) ? selected.filter((p): p is string => typeof p === "string") : [selected as string]);
   } catch (err) {
     showNotice(errorMessage(err));
   }
@@ -372,7 +1230,104 @@ async function pickFolder(): Promise<void> {
   try {
     const selected = await open({ multiple: false, directory: true });
     if (typeof selected !== "string") return;
-    applyAddResult(await invoke<AddResult>("add_folder", { path: selected }));
+    applyAddResult(
+      await invoke<AddResult>("add_folder", { path: selected, recursive: recursiveCheckbox.checked }),
+    );
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+function parseUriList(text: string): string[] {
+  const out: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("file://")) {
+      let p = line.slice("file://".length);
+      if (p.startsWith("localhost/")) p = p.slice("localhost".length);
+      try {
+        p = decodeURIComponent(p);
+      } catch {
+        // keep raw
+      }
+      if (/^\/[a-zA-Z]:\//.test(p)) p = p.slice(1).replace(/\//g, "\\");
+      out.push(p);
+    } else if (/^[a-zA-Z]:[\\/]/.test(line) || line.startsWith("/")) {
+      out.push(line);
+    }
+  }
+  return out;
+}
+
+async function pasteFromClipboard(): Promise<void> {
+  if (snapshot?.phase === "running") {
+    showNotice("Cannot paste while a batch is running.");
+    return;
+  }
+  try {
+    let paths: string[] = [];
+    try {
+      paths = await invoke<string[]>("read_clipboard_files");
+    } catch {
+      paths = [];
+    }
+    if (paths.length === 0) {
+      const text = await readText().catch(() => "");
+      paths = parseUriList(text);
+    }
+    if (paths.length === 0) {
+      showNotice("No files found on the clipboard. Copy files in your file manager first, then paste here.");
+      return;
+    }
+    await addPaths(paths);
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+async function importList(): Promise<void> {
+  try {
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Text file lists", extensions: ["txt"] }],
+    });
+    if (typeof selected !== "string") return;
+    applyAddResult(
+      await invoke<AddResult>("import_list_file", {
+        path: selected,
+        recursive: recursiveCheckbox.checked,
+      }),
+    );
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+async function exportList(): Promise<void> {
+  try {
+    const path = await save({
+      defaultPath: "kofiprint-queue.txt",
+      filters: [{ name: "Text file lists", extensions: ["txt"] }],
+    });
+    if (typeof path !== "string") return;
+    const count = await invoke<number>("export_list_file", { path });
+    showNotice(`Exported ${count} file path(s) to ${path}`);
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+async function exportReport(): Promise<void> {
+  try {
+    const path = await save({
+      defaultPath: "kofiprint-report.csv",
+      filters: [{ name: "CSV reports", extensions: ["csv"] }],
+    });
+    if (typeof path !== "string") return;
+    const count = await invoke<number>("export_report", { path });
+    showNotice(`Report for ${count} file(s) saved to ${path}`);
   } catch (err) {
     showNotice(errorMessage(err));
   }
@@ -398,27 +1353,46 @@ async function startBatch(): Promise<void> {
     showNotice("Select a printer first (click Refresh if the list is empty).");
     return;
   }
+  // Warn (but don't block) on styles the selected printer doesn't support.
+  const warnings: string[] = [];
+  for (const job of snapshot.jobs) {
+    for (const note of unsupportedNotes(jobStyle(job))) {
+      const text = `${job.file_name}: ${note}`;
+      if (!warnings.includes(text)) warnings.push(text);
+    }
+  }
   const perJobDelays: Array<[string, number | null]> = snapshot.jobs.map((job) => [
     job.id,
     delayOverrides.has(job.id) ? (delayOverrides.get(job.id) ?? null) : job.per_job_delay_secs,
   ]);
   try {
-    showNotice(null);
+    showNotice(warnings.length > 0 ? warnings.join(" | ") : null);
+    selectedIds.clear();
+    anchorId = null;
     const started = await invoke<ProgressEvent>("start_batch", {
       config: {
         printer,
         timing: {
           post_job_delay_secs: parseNonNegativeInt(delayInput, 5),
-          poll_interval_ms: 1000,
-          job_timeout_secs: 600,
+          poll_interval_ms: settings.timing.poll_interval_ms,
+          job_timeout_secs: settings.timing.job_timeout_secs,
           continue_on_error: continueCheckbox.checked,
-          copies: Math.max(1, parseNonNegativeInt(copiesInput, 1)),
         },
         page_size: localePageSize(),
+        default_style: {
+          ...settings.default_style,
+          copies: Math.max(1, parseNonNegativeInt(copiesInput, 1)),
+        },
+        report_page: settings.report_page,
+        post_processing: settings.post_processing,
         per_job_delays: perJobDelays,
+        per_job_styles: Array.from(styleOverrides.entries()),
       },
     });
     render(started);
+    // Remember the printer for next launch (best effort).
+    settings = { ...settings, last_printer: printer };
+    void invoke("save_settings", { settings }).catch(() => undefined);
   } catch (err) {
     showNotice(errorMessage(err));
   }
@@ -433,6 +1407,13 @@ async function sendControl(command: "pause_batch" | "resume_batch" | "skip_coold
 }
 
 async function init(): Promise<void> {
+  try {
+    settings = await invoke<AppSettings>("get_settings");
+  } catch {
+    settings = defaultSettings();
+  }
+  applySettingsToTopbar();
+
   try {
     render(await invoke<ProgressEvent>("get_snapshot"));
   } catch (err) {
@@ -458,12 +1439,16 @@ async function init(): Promise<void> {
       }
     });
   } catch {
-    // Drag & drop is progressive enhancement; the picker buttons always work.
+    // Drag & drop is progressive enhancement; picker/paste always work.
   }
 
   refreshPrintersBtn.addEventListener("click", () => void refreshPrinters());
+  printerSelect.addEventListener("change", () => void refreshCapabilities());
   addFilesBtn.addEventListener("click", () => void pickFiles());
   addFolderBtn.addEventListener("click", () => void pickFolder());
+  pasteBtn.addEventListener("click", () => void pasteFromClipboard());
+  importListBtn.addEventListener("click", () => void importList());
+  exportListBtn.addEventListener("click", () => void exportList());
   clearBtn.addEventListener("click", () => void clearQueue());
   startBtn.addEventListener("click", () => void startBatch());
   pauseBtn.addEventListener("click", () => {
@@ -471,6 +1456,111 @@ async function init(): Promise<void> {
   });
   skipBtn.addEventListener("click", () => void sendControl("skip_cooldown"));
   cancelBtn.addEventListener("click", () => void sendControl("cancel_batch"));
+  exportReportBtn.addEventListener("click", () => void exportReport());
+
+  bulkStyleBtn.addEventListener("click", () => openStyleEditor(Array.from(selectedIds)));
+  bulkMoveUpBtn.addEventListener("click", () => void moveSelected("up"));
+  bulkMoveDownBtn.addEventListener("click", () => void moveSelected("down"));
+  bulkRemoveBtn.addEventListener("click", () => void removeSelected());
+  bulkClearBtn.addEventListener("click", () => {
+    selectedIds.clear();
+    anchorId = null;
+    refreshSelectionUI();
+  });
+
+  styleModalClose.addEventListener("click", closeStyleEditor);
+  styleCancelBtn.addEventListener("click", closeStyleEditor);
+  styleSaveBtn.addEventListener("click", () => {
+    if (editorForm) {
+      const style = editorForm.read();
+      for (const id of editorJobIds) styleOverrides.set(id, clone(style));
+    }
+    closeStyleEditor();
+    if (snapshot) render(snapshot);
+  });
+
+  settingsBtn.addEventListener("click", () => void openSettings());
+  settingsClose.addEventListener("click", () => {
+    settingsModal.hidden = true;
+  });
+  settingsCancelBtn.addEventListener("click", () => {
+    settingsModal.hidden = true;
+  });
+  settingsSaveBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const gathered = gatherModalSettings();
+        settings = await invoke<AppSettings>("save_settings", { settings: gathered });
+        applySettingsToTopbar();
+        settingsModal.hidden = true;
+        showNotice("Settings saved.");
+        if (snapshot) render(snapshot);
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  settingsResetBtn.addEventListener("click", () => {
+    modalSettings = defaultSettings();
+    populateSettingsModal();
+    showNotice("Defaults restored in the dialog — Save settings to persist.");
+  });
+  settingsExportBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const path = await save({
+          defaultPath: "kofiprint-settings.json",
+          filters: [{ name: "KofiPrint settings", extensions: ["json"] }],
+        });
+        if (typeof path !== "string") return;
+        await invoke("save_profile", { path, settings: gatherModalSettings() });
+        showNotice(`Profile exported to ${path}`);
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  settingsImportBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const selected = await open({
+          multiple: false,
+          directory: false,
+          filters: [{ name: "KofiPrint settings", extensions: ["json"] }],
+        });
+        if (typeof selected !== "string") return;
+        modalSettings = await invoke<AppSettings>("load_profile", { path: selected });
+        populateSettingsModal();
+        showNotice("Profile imported — Save settings to persist.");
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  setPostTargetBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const selected = await open({ multiple: false, directory: true });
+        if (typeof selected === "string") setPostTarget.value = selected;
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+
+  document.addEventListener("keydown", (evt) => {
+    const target = evt.target as HTMLElement | null;
+    const typing = !!target?.closest("input, textarea, select");
+    const key = evt.key.toLowerCase();
+    if ((evt.ctrlKey || evt.metaKey) && key === "v" && !typing) {
+      evt.preventDefault();
+      void pasteFromClipboard();
+      return;
+    }
+    if (evt.key === "Delete" && !typing && selectedIds.size > 0 && snapshot?.phase !== "running") {
+      void removeSelected();
+    }
+  });
 
   void loadWarnings();
   void refreshPrinters();

@@ -1,12 +1,18 @@
+﻿use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use image::GenericImageView;
+use lopdf::{Dictionary, Document as LopdfDocument, Object, ObjectId, Stream};
 
 use crate::error::{AppError, AppResult};
-use crate::models::{FileFormat, PageSize};
+use crate::models::{
+    BookletBinding, CoverPageMode, FileFormat, FileMetadata, LayoutMode, OddEven, PageSize,
+    PrintStyle,
+};
 
 const LIBREOFFICE_TIMEOUT_SECS: u64 = 120;
 /// Word's first launch/update checks can be slow; give COM export more room.
@@ -26,6 +32,7 @@ pub async fn convert_to_pdf(
     out_dir: &Path,
     index: usize,
     page_size: PageSize,
+    style: &PrintStyle,
 ) -> AppResult<PathBuf> {
     if !input.exists() {
         return Err(AppError::NotFound(input.display().to_string()));
@@ -34,10 +41,10 @@ pub async fn convert_to_pdf(
     let format = FileFormat::from_extension(ext)
         .ok_or_else(|| AppError::UnsupportedFormat(input.display().to_string()))?;
 
-    match format {
+    let normalized = match format {
         FileFormat::Pdf => {
             validate_pdf(input)?;
-            Ok(input.to_path_buf())
+            input.to_path_buf()
         }
         FileFormat::Png | FileFormat::Jpeg => {
             let input = input.to_path_buf();
@@ -48,10 +55,25 @@ pub async fn convert_to_pdf(
                 .map_err(|e| AppError::Conversion {
                     path: input_display,
                     reason: format!("image conversion task failed: {e}"),
-                })?
+                })??
         }
-        FileFormat::Docx => convert_docx(input, out_dir, index).await,
+        FileFormat::Docx => convert_docx(input, out_dir, index).await?,
+    };
+
+    if needs_transform(style) {
+        transform_pdf(&normalized, out_dir, index, page_size, style, input)
+    } else {
+        Ok(normalized)
     }
+}
+
+fn needs_transform(style: &PrintStyle) -> bool {
+    !style.page_range.trim().is_empty()
+        || style.odd_even != OddEven::All
+        || style.reverse_pages
+        || style.skip_repeated_pages
+        || style.layout != LayoutMode::Normal
+        || style.cover_page != CoverPageMode::None
 }
 
 fn validate_pdf(path: &Path) -> AppResult<()> {
@@ -70,6 +92,180 @@ fn validate_pdf(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Extract display metadata (size, pages, page/image dimensions) at add time.
+/// Bestâ€‘effort: failures yield partial metadata rather than rejecting the file.
+pub fn extract_metadata(path: &Path, format: FileFormat) -> FileMetadata {
+    let mut meta = FileMetadata {
+        file_size_bytes: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        ..Default::default()
+    };
+    match format {
+        FileFormat::Pdf => {
+            if let Ok(doc) = LopdfDocument::load(path) {
+                meta.page_count = Some(doc.get_pages().len() as u32);
+                if let Some(&first_page) = doc.get_pages().values().next() {
+                    if let Some([x1, y1, x2, y2]) = page_box(&doc, first_page) {
+                        meta.page_width_mm = Some((x2 - x1) * 25.4 / 72.0);
+                        meta.page_height_mm = Some((y2 - y1) * 25.4 / 72.0);
+                    }
+                }
+            }
+        }
+        FileFormat::Png | FileFormat::Jpeg => {
+            meta.page_count = Some(1);
+            if let Ok(reader) = image::ImageReader::open(path) {
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    meta.image_width_px = Some(w);
+                    meta.image_height_px = Some(h);
+                }
+            }
+        }
+        FileFormat::Docx => {
+            meta.page_count = docx_cached_page_count(path);
+        }
+    }
+    meta
+}
+
+fn docx_cached_page_count(path: &Path) -> Option<u32> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut app_xml = archive.by_name("docProps/app.xml").ok()?;
+    let mut text = String::new();
+    app_xml.read_to_string(&mut text).ok()?;
+    let start = text.find("<Pages>")? + "<Pages>".len();
+    let rest = &text[start..];
+    let end = rest.find('<')?;
+    rest[..end].trim().parse::<u32>().ok()
+}
+
+fn object_to_f32(object: &Object) -> Option<f32> {
+    match object {
+        Object::Integer(i) => Some(*i as f32),
+        Object::Real(r) => Some(*r),
+        _ => None,
+    }
+}
+
+fn mb_to_pt(mm: f32) -> f32 {
+    mm * 72.0 / 25.4
+}
+
+/// Effective MediaBox (points) of a page, walking up the Pages tree.
+fn page_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
+    let mut current = Some(page_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let dict = doc.get_dictionary(id).ok()?;
+        if let Ok(media_box) = dict.get(b"MediaBox") {
+            let resolved = doc.dereference(media_box).map(|(_, o)| o).unwrap_or(media_box);
+            if let Object::Array(items) = resolved {
+                let nums: Option<Vec<f32>> = items.iter().map(object_to_f32).collect();
+                if let Some(nums) = nums {
+                    if nums.len() == 4 {
+                        return Some([nums[0], nums[1], nums[2], nums[3]]);
+                    }
+                }
+            }
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    None
+}
+
+/// Parse a 2Printerâ€‘style page range (`1,3-5,10-last`, `last1`, descending
+/// ranges allowed) against a document's page total. Returns 1â€‘based pages.
+pub fn parse_page_range(spec: &str, total: u32) -> Result<Vec<u32>, String> {
+    if total == 0 {
+        return Err("document has no pages".to_string());
+    }
+    fn endpoint(token: &str, total: u32) -> Result<u32, String> {
+        let token = token.trim().to_ascii_lowercase();
+        let value: i64 = if token == "last" {
+            total as i64
+        } else if let Some(rest) = token.strip_prefix("last") {
+            let back: i64 = rest
+                .parse()
+                .map_err(|_| format!("invalid page token '{token}'"))?;
+            total as i64 - back
+        } else {
+            token
+                .parse::<i64>()
+                .map_err(|_| format!("invalid page token '{token}'"))?
+        };
+        if value < 1 || value > total as i64 {
+            Err(format!("page {value} is out of range 1-{total}"))
+        } else {
+            Ok(value as u32)
+        }
+    }
+
+    let mut pages = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = part.split_once('-') {
+            let start = endpoint(a, total)?;
+            let end = endpoint(b, total)?;
+            if start <= end {
+                pages.extend(start..=end);
+            } else {
+                let mut p = start;
+                loop {
+                    pages.push(p);
+                    if p == end {
+                        break;
+                    }
+                    p -= 1;
+                }
+            }
+        } else {
+            pages.push(endpoint(part, total)?);
+        }
+    }
+    if pages.is_empty() {
+        Err(format!("no pages selected by '{spec}'"))
+    } else {
+        Ok(pages)
+    }
+}
+
+pub fn select_pages(
+    spec: &str,
+    odd_even: OddEven,
+    reverse: bool,
+    skip_repeated: bool,
+    total: u32,
+) -> Result<Vec<u32>, String> {
+    let mut pages = if spec.trim().is_empty() {
+        (1..=total).collect::<Vec<u32>>()
+    } else {
+        parse_page_range(spec, total)?
+    };
+    pages.retain(|p| match odd_even {
+        OddEven::All => true,
+        OddEven::Odd => p % 2 == 1,
+        OddEven::Even => p % 2 == 0,
+    });
+    if skip_repeated {
+        let mut seen = HashSet::new();
+        pages.retain(|p| seen.insert(*p));
+    }
+    if reverse {
+        pages.reverse();
+    }
+    if pages.is_empty() {
+        Err("page selection is empty".to_string())
+    } else {
+        Ok(pages)
+    }
+}
+
 fn sanitize_stem(path: &Path) -> String {
     let stem = path
         .file_stem()
@@ -84,6 +280,545 @@ fn sanitize_stem(path: &Path) -> String {
     } else {
         cleaned
     }
+}
+
+// ---------------------------------------------------------------------------
+// PDF transforms: page subsetting, Nâ€‘up / booklet imposition, cover pages.
+// Implemented directly on lopdf objects: selected pages are imported into a
+// fresh document (as whole pages, or as Form XObjects placed on sheets).
+// ---------------------------------------------------------------------------
+
+fn conv_err_for(path: &Path, reason: impl std::fmt::Display) -> AppError {
+    AppError::Conversion {
+        path: path.display().to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+fn new_lopdf_doc() -> (LopdfDocument, ObjectId) {
+    let mut doc = LopdfDocument::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut pages = Dictionary::new();
+    pages.set("Type", "Pages");
+    pages.set("Kids", Object::Array(vec![]));
+    pages.set("Count", Object::Integer(0));
+    pages.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    doc.set_object(pages_id, Object::Dictionary(pages));
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", "Catalog");
+    catalog.set("Pages", pages_id);
+    let catalog_id = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog_id);
+    (doc, pages_id)
+}
+
+fn append_page(doc: &mut LopdfDocument, pages_id: ObjectId, page_id: ObjectId, count: &mut u32) {
+    if let Ok(pages) = doc.get_object_mut(pages_id).and_then(Object::as_dict_mut) {
+        if let Ok(kids) = pages.get_mut(b"Kids").and_then(Object::as_array_mut) {
+            kids.push(Object::Reference(page_id));
+        }
+        *count += 1;
+        pages.set("Count", Object::Integer(*count as i64));
+    }
+}
+
+fn escape_pdf_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Add a text page (cover/report style) to a document being built.
+fn make_text_page(
+    doc: &mut LopdfDocument,
+    pages_id: ObjectId,
+    count: &mut u32,
+    width_pt: f32,
+    height_pt: f32,
+    lines: &[String],
+) {
+    let mut font = Dictionary::new();
+    font.set("Type", "Font");
+    font.set("Subtype", "Type1");
+    font.set("BaseFont", "Helvetica");
+    let font_id = doc.add_object(font);
+    let mut font_map = Dictionary::new();
+    font_map.set("F1", font_id);
+    let mut resources = Dictionary::new();
+    resources.set("Font", font_map);
+    let resources_id = doc.add_object(resources);
+
+    let mut content = String::new();
+    if !lines.is_empty() {
+        let top = height_pt - 96.0;
+        content.push_str(&format!("BT /F1 20 Tf 72 {top} Td "));
+        let mut first = true;
+        for line in lines {
+            if first {
+                content.push_str(&format!("({}) Tj", escape_pdf_text(line)));
+                first = false;
+            } else {
+                content.push_str(&format!(" 0 -28 Td ({}) Tj", escape_pdf_text(line)));
+            }
+        }
+        content.push_str(" ET");
+    }
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+
+    let mut page = Dictionary::new();
+    page.set("Type", "Page");
+    page.set("Parent", pages_id);
+    page.set("Contents", content_id);
+    page.set("Resources", resources_id);
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Real(width_pt),
+            Object::Real(height_pt),
+        ]),
+    );
+    let page_id = doc.add_object(page);
+    append_page(doc, pages_id, page_id, count);
+}
+
+/// Write a simple multiâ€‘page text PDF (used for the printed report page).
+pub fn make_text_pdf(path: &Path, lines: &[String], page_size: PageSize) -> AppResult<PathBuf> {
+    let (w_mm, h_mm) = page_size.dimensions_mm();
+    let (w_pt, h_pt) = (mb_to_pt(w_mm), mb_to_pt(h_mm));
+    let (doc, pages_id) = new_lopdf_doc();
+    let mut doc = doc;
+    let mut count = 0u32;
+    let wrapped: Vec<String> = lines
+        .iter()
+        .flat_map(|line| {
+            if line.is_empty() {
+                vec![String::new()]
+            } else {
+                line.chars()
+                    .collect::<Vec<_>>()
+                    .chunks(88)
+                    .map(|c| c.iter().collect::<String>())
+                    .collect()
+            }
+        })
+        .collect();
+    let chunks: Vec<&[String]> = if wrapped.is_empty() {
+        vec![&[]]
+    } else {
+        wrapped.chunks(36).collect()
+    };
+    for chunk in chunks {
+        make_text_page(&mut doc, pages_id, &mut count, w_pt, h_pt, chunk);
+    }
+    doc.save(path)
+        .map_err(|e| conv_err_for(path, format!("writing text PDF: {e}")))?;
+    Ok(path.to_path_buf())
+}
+
+fn remap_value(
+    src: &LopdfDocument,
+    dst: &mut LopdfDocument,
+    value: &Object,
+    memo: &mut HashMap<ObjectId, ObjectId>,
+) -> AppResult<Object> {
+    match value {
+        Object::Reference(id) => Ok(Object::Reference(remap_object(src, dst, *id, memo)?)),
+        Object::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(remap_value(src, dst, item, memo)?);
+            }
+            Ok(Object::Array(out))
+        }
+        Object::Dictionary(dict) => {
+            let mut out = Dictionary::new();
+            for (key, val) in dict.iter() {
+                out.set(key.clone(), remap_value(src, dst, val, memo)?);
+            }
+            Ok(Object::Dictionary(out))
+        }
+        Object::Stream(stream) => {
+            let mut dict = Dictionary::new();
+            for (key, val) in stream.dict.iter() {
+                dict.set(key.clone(), remap_value(src, dst, val, memo)?);
+            }
+            Ok(Object::Stream(Stream::new(dict, stream.content.clone())))
+        }
+        other => Ok(other.clone()),
+    }
+}
+
+fn remap_object(
+    src: &LopdfDocument,
+    dst: &mut LopdfDocument,
+    id: ObjectId,
+    memo: &mut HashMap<ObjectId, ObjectId>,
+) -> AppResult<ObjectId> {
+    if let Some(existing) = memo.get(&id) {
+        return Ok(*existing);
+    }
+    let new_id = dst.new_object_id();
+    memo.insert(id, new_id);
+    let source_path = Path::new("<pdf>");
+    let obj = src
+        .get_object(id)
+        .map_err(|e| conv_err_for(source_path, format!("importing PDF object: {e}")))?;
+    let remapped = remap_value(src, dst, obj, memo)?;
+    dst.set_object(new_id, remapped);
+    Ok(new_id)
+}
+
+/// The effective Resources object of a page (own or inherited), imported.
+fn import_resources(
+    src: &LopdfDocument,
+    dst: &mut LopdfDocument,
+    page_id: ObjectId,
+    memo: &mut HashMap<ObjectId, ObjectId>,
+) -> AppResult<Option<ObjectId>> {
+    let mut current = Some(page_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let dict = match src.get_dictionary(id) {
+            Ok(d) => d.clone(),
+            Err(_) => break,
+        };
+        if dict.has(b"Resources") {
+            if let Ok(resources) = dict.get(b"Resources") {
+                let remapped = remap_value(src, dst, resources, memo)?;
+                return Ok(Some(match remapped {
+                    Object::Reference(rid) => rid,
+                    other => dst.add_object(other),
+                }));
+            }
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    Ok(None)
+}
+
+fn normalized_dict_entry(
+    src: &LopdfDocument,
+    dst: &mut LopdfDocument,
+    page_id: ObjectId,
+    key: &[u8],
+    memo: &mut HashMap<ObjectId, ObjectId>,
+) -> AppResult<Option<Object>> {
+    let mut current = Some(page_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let dict = match src.get_dictionary(id) {
+            Ok(d) => d.clone(),
+            Err(_) => break,
+        };
+        if dict.has(key) {
+            if let Ok(value) = dict.get(key) {
+                return Ok(Some(remap_value(src, dst, value, memo)?));
+            }
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    Ok(None)
+}
+
+/// Import a source page as a full page of the new document.
+fn import_page_as_page(
+    dst: &mut LopdfDocument,
+    src: &LopdfDocument,
+    page_id: ObjectId,
+    pages_id: ObjectId,
+) -> AppResult<ObjectId> {
+    let new_id = dst.new_object_id();
+    let mut memo: HashMap<ObjectId, ObjectId> = HashMap::new();
+    memo.insert(page_id, new_id); // page selfâ€‘references (annots) map here
+    let src_dict = src
+        .get_dictionary(page_id)
+        .map_err(|e| conv_err_for(Path::new("<pdf>"), format!("reading page: {e}")))?
+        .clone();
+    let mut nd = Dictionary::new();
+    for (key, val) in src_dict.iter() {
+        if key.as_slice() == b"Parent" {
+            continue;
+        }
+        nd.set(key.clone(), remap_value(src, dst, val, &mut memo)?);
+    }
+    nd.set("Type", "Page");
+    nd.set("Parent", pages_id);
+    if !nd.has(b"Resources") {
+        if let Some(rid) = import_resources(src, dst, page_id, &mut memo)? {
+            nd.set("Resources", rid);
+        }
+    }
+    if !nd.has(b"MediaBox") {
+        if let Some(media_box) = normalized_dict_entry(src, dst, page_id, b"MediaBox", &mut memo)? {
+            nd.set("MediaBox", media_box);
+        }
+    }
+    dst.set_object(new_id, Object::Dictionary(nd));
+    Ok(new_id)
+}
+
+/// Import a source page as a Form XObject; returns (id, mediabox in points).
+fn import_page_as_form(
+    dst: &mut LopdfDocument,
+    src: &LopdfDocument,
+    page_id: ObjectId,
+) -> AppResult<(ObjectId, [f32; 4])> {
+    let source_path = Path::new("<pdf>");
+    let mediabox = page_box(src, page_id)
+        .ok_or_else(|| conv_err_for(source_path, "source page has no MediaBox"))?;
+    let mut memo: HashMap<ObjectId, ObjectId> = HashMap::new();
+    let resources_id = import_resources(src, dst, page_id, &mut memo)?;
+    let content = src
+        .get_page_content(page_id)
+        .map_err(|e| conv_err_for(source_path, format!("reading page content: {e}")))?;
+    let mut dict = Dictionary::new();
+    dict.set("Type", "XObject");
+    dict.set("Subtype", "Form");
+    dict.set(
+        "BBox",
+        Object::Array(
+            mediabox
+                .iter()
+                .map(|v| Object::Real(*v))
+                .collect::<Vec<_>>(),
+        ),
+    );
+    dict.set(
+        "Matrix",
+        Object::Array(vec![
+            Object::Integer(1),
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(1),
+            Object::Integer(0),
+            Object::Integer(0),
+        ]),
+    );
+    if let Some(rid) = resources_id {
+        dict.set("Resources", rid);
+    }
+    let form_id = dst.add_object(Stream::new(dict, content));
+    Ok((form_id, mediabox))
+}
+
+fn sheet_size_pt(
+    style: &PrintStyle,
+    page_size: PageSize,
+    fallback: Option<[f32; 4]>,
+) -> (f32, f32) {
+    if let Some((w_mm, h_mm)) = style.paper.dimensions_mm() {
+        return (mb_to_pt(w_mm), mb_to_pt(h_mm));
+    }
+    if let Some([x1, y1, x2, y2]) = fallback {
+        return (x2 - x1, y2 - y1);
+    }
+    let (w_mm, h_mm) = page_size.dimensions_mm();
+    (mb_to_pt(w_mm), mb_to_pt(h_mm))
+}
+
+/// Apply page selection / layout / cover transforms, producing a new PDF.
+fn transform_pdf(
+    normalized: &Path,
+    out_dir: &Path,
+    index: usize,
+    page_size: PageSize,
+    style: &PrintStyle,
+    original_input: &Path,
+) -> AppResult<PathBuf> {
+    let fail = |reason: String| AppError::Conversion {
+        path: original_input.display().to_string(),
+        reason,
+    };
+    let src = LopdfDocument::load(normalized)
+        .map_err(|e| fail(format!("could not read normalised PDF for page transforms: {e}")))?;
+    let pages_map = src.get_pages();
+    let total = pages_map.len() as u32;
+    if total == 0 {
+        return Err(fail("document has no pages".to_string()));
+    }
+    let selected_numbers = select_pages(
+        &style.page_range,
+        style.odd_even,
+        style.reverse_pages,
+        style.skip_repeated_pages,
+        total,
+    )
+    .map_err(|e| fail(format!("invalid page selection: {e}")))?;
+    let selected_ids: Vec<ObjectId> = selected_numbers
+        .iter()
+        .filter_map(|n| pages_map.get(n).copied())
+        .collect();
+
+    let first_box = selected_ids.first().and_then(|id| page_box(&src, *id));
+    let (mut out_doc, out_pages_id) = new_lopdf_doc();
+    let mut count = 0u32;
+
+    // Cover page (merged once per document; perâ€‘copy covers are out of scope).
+    if style.cover_page != CoverPageMode::None {
+        let (mut sw, mut sh) = sheet_size_pt(style, page_size, first_box);
+        if style.layout != LayoutMode::Normal && sw < sh {
+            std::mem::swap(&mut sw, &mut sh);
+        }
+        let lines: Vec<String> = match style.cover_page {
+            CoverPageMode::Filename => {
+                let folder = original_input
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                vec![
+                    original_input
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    folder,
+                ]
+            }
+            _ => Vec::new(),
+        };
+        make_text_page(&mut out_doc, out_pages_id, &mut count, sw, sh, &lines);
+    }
+
+    match style.layout {
+        LayoutMode::Normal => {
+            for page_id in &selected_ids {
+                let imported = import_page_as_page(&mut out_doc, &src, *page_id, out_pages_id)
+                    .map_err(|e| fail(format!("{e}")))?;
+                append_page(&mut out_doc, out_pages_id, imported, &mut count);
+            }
+        }
+        LayoutMode::NUp | LayoutMode::Booklet => {
+            let (cols, rows) = if style.layout == LayoutMode::Booklet {
+                (2u32, 1u32)
+            } else {
+                (style.layout_cols.max(1), style.layout_rows.max(1))
+            };
+            let (mut sheet_w, mut sheet_h) = sheet_size_pt(style, page_size, first_box);
+            if sheet_w < sheet_h {
+                std::mem::swap(&mut sheet_w, &mut sheet_h); // landscape sheets
+            }
+            // Ordered (left,right) slot pairs per sheet.
+            let mut sheets: Vec<Vec<Option<ObjectId>>> = Vec::new();
+            if style.layout == LayoutMode::Booklet {
+                let mut padded: Vec<Option<ObjectId>> =
+                    selected_ids.iter().map(|id| Some(*id)).collect();
+                while padded.len() % 4 != 0 {
+                    padded.push(None);
+                }
+                // Rightâ€‘binding reverses the sheet sequence.
+                let sheet_count = padded.len() / 4;
+                for s in 0..sheet_count {
+                    let front_left = padded[padded.len() - 1 - 2 * s];
+                    let front_right = padded[2 * s];
+                    let back_left = padded[2 * s + 1];
+                    let back_right = padded[padded.len() - 2 - 2 * s];
+                    let (fl, fr, bl, br) = match style.booklet_binding {
+                        BookletBinding::Left => (front_left, front_right, back_left, back_right),
+                        BookletBinding::Right => (front_right, front_left, back_right, back_left),
+                    };
+                    sheets.push(vec![fl, fr]);
+                    sheets.push(vec![bl, br]);
+                }
+            } else {
+                let per_sheet = (cols * rows) as usize;
+                for chunk in selected_ids.chunks(per_sheet) {
+                    let mut slots: Vec<Option<ObjectId>> =
+                        chunk.iter().map(|id| Some(*id)).collect();
+                    while slots.len() < per_sheet {
+                        slots.push(None);
+                    }
+                    sheets.push(slots);
+                }
+            }
+
+            let margin = 36.0f32;
+            let gap = 12.0f32;
+            let slot_w = (sheet_w - 2.0 * margin - (cols as f32 - 1.0) * gap) / cols as f32;
+            let slot_h = (sheet_h - 2.0 * margin - (rows as f32 - 1.0) * gap) / rows as f32;
+            let mut form_counter = 0u32;
+            for slots in &sheets {
+                let mut xobjects = Dictionary::new();
+                let mut content = String::new();
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    let Some(page_id) = slot else { continue };
+                    let (form_id, mb) = import_page_as_form(&mut out_doc, &src, *page_id)
+                        .map_err(|e| fail(format!("{e}")))?;
+                    form_counter += 1;
+                    let form_name = format!("Fx{form_counter}");
+                    xobjects.set(form_name.clone(), form_id);
+                    let col = (slot_idx as u32 % cols) as f32;
+                    let row = (slot_idx as u32 / cols) as f32;
+                    let src_w = mb[2] - mb[0];
+                    let src_h = mb[3] - mb[1];
+                    let scale = (slot_w / src_w).min(slot_h / src_h);
+                    let placed_w = src_w * scale;
+                    let placed_h = src_h * scale;
+                    let slot_x = margin + col * (slot_w + gap);
+                    let slot_top_y = sheet_h - margin - row * (slot_h + gap);
+                    let tx = slot_x + (slot_w - placed_w) / 2.0 - mb[0] * scale;
+                    let ty = slot_top_y - slot_h + (slot_h - placed_h) / 2.0 - mb[1] * scale;
+                    content.push_str(&format!(
+                        "q {s:.4} 0 0 {s:.4} {x:.2} {y:.2} cm /{n} Do Q\n",
+                        s = scale,
+                        x = tx,
+                        y = ty,
+                        n = form_name
+                    ));
+                }
+                let mut resources = Dictionary::new();
+                resources.set("XObject", xobjects);
+                let resources_id = out_doc.add_object(resources);
+                let content_id =
+                    out_doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+                let mut page = Dictionary::new();
+                page.set("Type", "Page");
+                page.set("Parent", out_pages_id);
+                page.set("Contents", content_id);
+                page.set("Resources", resources_id);
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Real(sheet_w),
+                        Object::Real(sheet_h),
+                    ]),
+                );
+                let page_id = out_doc.add_object(page);
+                append_page(&mut out_doc, out_pages_id, page_id, &mut count);
+            }
+        }
+    }
+
+    let stem = sanitize_stem(original_input);
+    let out_path = out_dir.join(format!("{index:03}-{stem}-transformed.pdf"));
+    out_doc
+        .save(&out_path)
+        .map_err(|e| fail(format!("writing transformed PDF: {e}")))?;
+    Ok(out_path)
 }
 
 fn convert_image_blocking(input: &Path, out_dir: &Path, index: usize, page_size: PageSize) -> AppResult<PathBuf> {
@@ -240,7 +975,7 @@ pub fn find_libreoffice() -> Option<PathBuf> {
     // On Windows prefer soffice.com (console launcher, waits for the real
     // soffice.bin and honours redirected stdio). soffice.exe is a detached
     // GUI launcher: it exits immediately while soffice.bin keeps running,
-    // holding our stdout/stderr pipes open — which hung cmd.output() until
+    // holding our stdout/stderr pipes open â€” which hung cmd.output() until
     // the conversion timeout in live testing.
     let exe_names: &[&str] = if cfg!(windows) {
         &["soffice.com", "soffice.exe", "soffice"]
@@ -280,10 +1015,10 @@ pub fn find_libreoffice() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// `.docx` conversion entry point: LibreOffice first (cross‑platform,
+/// `.docx` conversion entry point: LibreOffice first (crossâ€‘platform,
 /// deterministic headless); on Windows, if LibreOffice is absent, fall back
 /// to automating the user's installed Microsoft Word via COM (decision #37).
-/// A present‑but‑failing LibreOffice does *not* fall through — a corrupt
+/// A presentâ€‘butâ€‘failing LibreOffice does *not* fall through â€” a corrupt
 /// document should report LibreOffice's error, not hang in Word.
 async fn convert_docx(input: &Path, out_dir: &Path, index: usize) -> AppResult<PathBuf> {
     match convert_docx_libreoffice(input, out_dir, index).await {
@@ -397,7 +1132,7 @@ async fn word_process_ids() -> std::collections::HashSet<u32> {
 }
 
 /// Kill WINWORD processes that appeared after `before` was taken. Used after
-/// a failed/timed‑out export: killing the PowerShell host does not stop the
+/// a failed/timedâ€‘out export: killing the PowerShell host does not stop the
 /// COM server it spawned, which would otherwise linger as a zombie.
 #[cfg(windows)]
 async fn kill_new_word_processes(before: &std::collections::HashSet<u32>) {
@@ -416,7 +1151,7 @@ async fn kill_new_word_processes(before: &std::collections::HashSet<u32>) {
 
 /// Windows fallback: export via Microsoft Word COM (`ExportAsFixedFormat`,
 /// format 17 = wdExportFormatPDF) through a PowerShell host. Paths travel in
-/// environment variables, never string‑interpolated into the script.
+/// environment variables, never stringâ€‘interpolated into the script.
 #[cfg(windows)]
 async fn convert_docx_word(input: &Path, out_dir: &Path, index: usize) -> AppResult<PathBuf> {
     let err = |reason: String| AppError::Conversion {
@@ -530,7 +1265,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pdf = dir.path().join("sample.pdf");
         std::fs::write(&pdf, b"%PDF-1.4 fake body").unwrap();
-        let out = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4).await.unwrap();
+        let out = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4, &PrintStyle::default()).await.unwrap();
         assert_eq!(out, pdf);
     }
 
@@ -539,7 +1274,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pdf = dir.path().join("broken.pdf");
         std::fs::write(&pdf, b"not a pdf at all").unwrap();
-        let err = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4).await.unwrap_err();
+        let err = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4, &PrintStyle::default()).await.unwrap_err();
         assert!(matches!(err, AppError::InvalidPdf(_)), "got: {err}");
     }
 
@@ -553,7 +1288,7 @@ mod tests {
             image::Rgb([200, 30, 30]),
         ));
         img.save(&png_path).unwrap();
-        let out = convert_to_pdf(&png_path, dir.path(), 1, PageSize::A4).await.unwrap();
+        let out = convert_to_pdf(&png_path, dir.path(), 1, PageSize::A4, &PrintStyle::default()).await.unwrap();
         assert!(out.exists());
         let bytes = std::fs::read(&out).unwrap();
         assert!(bytes.starts_with(b"%PDF-"), "output missing PDF header: {:?}", &bytes[..bytes.len().min(16)]);
@@ -564,13 +1299,13 @@ mod tests {
     async fn missing_file_errors() {
         let dir = tempfile::tempdir().unwrap();
         let ghost = dir.path().join("nope.pdf");
-        let err = convert_to_pdf(&ghost, dir.path(), 0, PageSize::Letter).await.unwrap_err();
+        let err = convert_to_pdf(&ghost, dir.path(), 0, PageSize::Letter, &PrintStyle::default()).await.unwrap_err();
         assert!(matches!(err, AppError::NotFound(_)), "got: {err}");
     }
 
     #[test]
     fn sanitize_handles_spaces_and_unicode() {
-        let p = Path::new("my résumé (final).png");
+        let p = Path::new("my r\u{00e9}sum\u{00e9} (final).png");
         assert_eq!(sanitize_stem(p), "my_r_sum___final_");
     }
 
@@ -663,7 +1398,7 @@ mod tests {
         ])
     }
 
-    /// Live test of the preferred LibreOffice path. Self‑skips when
+    /// Live test of the preferred LibreOffice path. Selfâ€‘skips when
     /// LibreOffice is not installed (decision #38).
     #[tokio::test]
     async fn docx_converts_via_libreoffice_when_available() {
@@ -673,7 +1408,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let docx_path = dir.path().join("sample.docx");
         std::fs::write(&docx_path, minimal_docx()).unwrap();
-        let out = convert_to_pdf(&docx_path, dir.path(), 0, PageSize::A4)
+        let out = convert_to_pdf(&docx_path, dir.path(), 0, PageSize::A4, &PrintStyle::default())
             .await
             .expect("LibreOffice should convert the .docx");
         let bytes = std::fs::read(&out).unwrap();
@@ -681,7 +1416,7 @@ mod tests {
         assert!(bytes.len() > 200, "suspiciously small PDF: {} bytes", bytes.len());
     }
 
-    /// Live test of the Option B path. Self‑skips when LibreOffice is present
+    /// Live test of the Option B path. Selfâ€‘skips when LibreOffice is present
     /// (it stays preferred) or Word COM is unavailable.
     #[cfg(windows)]
     #[tokio::test]
@@ -693,7 +1428,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let docx_path = dir.path().join("sample.docx");
         std::fs::write(&docx_path, minimal_docx()).unwrap();
-        let out = convert_to_pdf(&docx_path, dir.path(), 0, PageSize::A4)
+        let out = convert_to_pdf(&docx_path, dir.path(), 0, PageSize::A4, &PrintStyle::default())
             .await
             .expect("Word COM fallback should convert the .docx");
         let bytes = std::fs::read(&out).unwrap();
@@ -704,5 +1439,122 @@ mod tests {
             before,
             "hidden Word instance must not be left behind"
         );
+    }
+
+    #[test]
+    fn page_range_parsing() {
+        assert_eq!(parse_page_range("1,3-5,last", 10).unwrap(), vec![1, 3, 4, 5, 10]);
+        assert_eq!(parse_page_range("5-3", 10).unwrap(), vec![5, 4, 3]);
+        assert_eq!(parse_page_range("last1", 10).unwrap(), vec![9]);
+        assert!(parse_page_range("11", 10).is_err());
+        assert!(parse_page_range("banana", 10).is_err());
+        assert!(parse_page_range("", 10).is_err());
+    }
+
+    #[test]
+    fn page_selection_filters() {
+        assert_eq!(
+            select_pages("1-6", OddEven::Odd, false, false, 10).unwrap(),
+            vec![1, 3, 5]
+        );
+        assert_eq!(
+            select_pages("1-4,2-3", OddEven::All, false, true, 10).unwrap(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            select_pages("", OddEven::All, true, false, 3).unwrap(),
+            vec![3, 2, 1]
+        );
+    }
+
+    fn text_pdf_with_pages(dir: &Path, pages: u32) -> PathBuf {
+        let lines: Vec<String> = (0..pages * 36)
+            .map(|i| format!("line {i}"))
+            .collect();
+        let path = dir.join("multi.pdf");
+        make_text_pdf(&path, &lines, PageSize::A4).unwrap();
+        path
+    }
+
+    fn pdf_page_count(path: &Path) -> usize {
+        LopdfDocument::load(path).unwrap().get_pages().len()
+    }
+
+    #[test]
+    fn metadata_for_pdf_and_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 2);
+        let meta = extract_metadata(&pdf, FileFormat::Pdf);
+        assert_eq!(meta.page_count, Some(2));
+        assert!(meta.file_size_bytes > 0);
+        let w = meta.page_width_mm.unwrap();
+        assert!((w - 210.0).abs() < 1.0, "A4 width expected, got {w}");
+
+        let png_path = dir.path().join("tiny.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 12, image::Rgb([1, 2, 3])))
+            .save(&png_path)
+            .unwrap();
+        let meta = extract_metadata(&png_path, FileFormat::Png);
+        assert_eq!(meta.image_width_px, Some(16));
+        assert_eq!(meta.image_height_px, Some(12));
+        assert_eq!(meta.page_count, Some(1));
+    }
+
+    #[tokio::test]
+    async fn page_range_subset_transform() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 3);
+        let style = PrintStyle {
+            page_range: "2".to_string(),
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        assert_eq!(pdf_page_count(&out), 1);
+    }
+
+    #[tokio::test]
+    async fn booklet_imposition_transform() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 4);
+        let style = PrintStyle {
+            layout: LayoutMode::Booklet,
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        // 4 pages -> 1 folded sheet = 2 printed sides.
+        assert_eq!(pdf_page_count(&out), 2);
+        let doc = LopdfDocument::load(&out).unwrap();
+        let first = *doc.get_pages().values().next().unwrap();
+        let [x1, _y1, x2, _y2] = page_box(&doc, first).unwrap();
+        assert!(x2 - x1 > 400.0, "booklet sheet should be landscape/wide, was {}", x2 - x1);
+    }
+
+    #[tokio::test]
+    async fn nup_and_cover_transforms() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 4);
+        let style = PrintStyle {
+            layout: LayoutMode::NUp,
+            layout_cols: 2,
+            layout_rows: 2,
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        assert_eq!(pdf_page_count(&out), 1);
+
+        let style = PrintStyle {
+            cover_page: CoverPageMode::Filename,
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&pdf, dir.path(), 1, PageSize::A4, &style)
+            .await
+            .unwrap();
+        assert_eq!(pdf_page_count(&out), 5); // cover + 4 pages
     }
 }

@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use super::{command_failed, run_capture, PrintBackend, SubmittedJob};
 use crate::error::{AppError, AppResult};
-use crate::models::PrinterInfo;
+use crate::models::{
+    Collation, ColorMode, DuplexMode, OrientationMode, PaperChoice, PrinterCapabilities,
+    PrinterInfo, ResolvedPrintStyle, ScaleMode,
+};
 
 pub struct WindowsBackend;
 
@@ -133,6 +136,87 @@ pub fn find_sumatra_pdf() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+/// Build the comma‑separated SumatraPDF `-print-settings` string for a
+/// resolved style. Empty string means "pass no -print-settings at all"
+/// (pure printer defaults). Repeat count uses SumatraPDF's `<n>x` syntax.
+pub fn build_sumatra_print_settings(style: &ResolvedPrintStyle) -> String {
+    let mut tokens: Vec<String> = Vec::new();
+    if style.copies > 1 {
+        tokens.push(format!("{}x", style.copies));
+        match style.collation {
+            Collation::ByPages => tokens.push("collate".to_string()),
+            Collation::ByDocuments => tokens.push("nocollate".to_string()),
+            Collation::AsInPrinter => {}
+        }
+    }
+    match style.duplex {
+        DuplexMode::Simplex => tokens.push("simplex".to_string()),
+        DuplexMode::LongEdge => tokens.push("duplexlong".to_string()),
+        DuplexMode::ShortEdge => tokens.push("duplexshort".to_string()),
+        DuplexMode::AsInPrinter => {}
+    }
+    match style.color {
+        ColorMode::Color => tokens.push("color".to_string()),
+        ColorMode::Monochrome => tokens.push("monochrome".to_string()),
+        ColorMode::AsInPrinter => {}
+    }
+    match style.paper {
+        PaperChoice::Auto => tokens.push("paper=auto".to_string()),
+        other => {
+            if let Some(name) = other.canonical_name() {
+                tokens.push(format!("paper={name}"));
+            }
+        }
+    }
+    if let Some(tray) = &style.tray {
+        if !tray.is_empty() {
+            tokens.push(format!("bin={tray}"));
+        }
+    }
+    match style.orientation {
+        OrientationMode::Portrait => tokens.push("portrait".to_string()),
+        OrientationMode::Landscape => tokens.push("landscape".to_string()),
+        OrientationMode::AsInDocument | OrientationMode::AsInPrinter => {}
+    }
+    match style.scale {
+        ScaleMode::Fit => tokens.push("fit".to_string()),
+        ScaleMode::Shrink => tokens.push("shrink".to_string()),
+        ScaleMode::Original => tokens.push("noscale".to_string()),
+        ScaleMode::Fill => tokens.push("stretch".to_string()),
+        ScaleMode::AsInPrinter => {}
+    }
+    tokens.join(",")
+}
+
+fn normalize_duplex_token(raw: &str) -> Option<&'static str> {
+    // .NET DuplexingCapability enum names.
+    match raw.to_ascii_lowercase().as_str() {
+        "onesided" | "simplex" => Some("simplex"),
+        "twosidedlongedge" | "long-edge" => Some("long-edge"),
+        "twosidedshortedge" | "short-edge" => Some("short-edge"),
+        _ => None,
+    }
+}
+
+fn normalize_color_token(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("monochrom") || lower == "gray" || lower == "greyscale" || lower == "grayscale" {
+        Some("monochrome")
+    } else if lower.contains("color") {
+        Some("color")
+    } else {
+        None
+    }
+}
+
+fn normalize_paper_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| *c != ' ')
+        .collect()
+}
+
 impl PrintBackend for WindowsBackend {
     async fn list_printers(&self) -> AppResult<Vec<PrinterInfo>> {
         let value = run_powershell(LIST_PRINTERS_SCRIPT, &[]).await?;
@@ -157,7 +241,13 @@ impl PrintBackend for WindowsBackend {
         Ok(printers)
     }
 
-    async fn submit_pdf(&self, printer: &str, copies: u32, pdf_path: &Path) -> AppResult<SubmittedJob> {
+    async fn submit_pdf(
+        &self,
+        printer: &str,
+        style: &ResolvedPrintStyle,
+        pdf_path: &Path,
+    ) -> AppResult<SubmittedJob> {
+        let copies = style.copies;
         let document_name = pdf_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -176,6 +266,7 @@ impl PrintBackend for WindowsBackend {
             .map(|j| j.id)
             .collect();
 
+        let mut warning: Option<String> = None;
         if let Some(sumatra) = find_sumatra_pdf() {
             let mut cmd = tokio::process::Command::new(&sumatra);
             cmd.kill_on_drop(true)
@@ -185,10 +276,9 @@ impl PrintBackend for WindowsBackend {
                 .arg("-print-to")
                 .arg(printer)
                 .arg("-silent");
-            if copies > 1 {
-                // SumatraPDF expresses repeats as "<n>x" in -print-settings
-                // (verified against upstream Command-line-arguments docs).
-                cmd.arg("-print-settings").arg(format!("{copies}x"));
+            let settings = build_sumatra_print_settings(style);
+            if !settings.is_empty() {
+                cmd.arg("-print-settings").arg(settings);
             }
             cmd.arg(pdf_path);
             let out = cmd.output().await.map_err(|e| {
@@ -201,6 +291,20 @@ impl PrintBackend for WindowsBackend {
                 )));
             }
         } else {
+            let style_explicit = style.duplex != DuplexMode::AsInPrinter
+                || style.color != ColorMode::AsInPrinter
+                || style.paper != PaperChoice::AsInPrinter
+                || style.tray.is_some()
+                || style.orientation == OrientationMode::Portrait
+                || style.orientation == OrientationMode::Landscape
+                || style.scale != ScaleMode::AsInPrinter
+                || style.collation != Collation::AsInPrinter;
+            if style_explicit {
+                warning = Some(
+                    "Print style settings were ignored: SumatraPDF is not installed and the shell fallback cannot apply duplex/colour/paper/tray settings"
+                        .to_string(),
+                );
+            }
             // Fallback: shell print verb via PowerShell. This uses whatever app
             // is associated with .pdf and may show UI; copies are honoured by
             // submitting once per copy.
@@ -239,7 +343,65 @@ impl PrintBackend for WindowsBackend {
         Ok(SubmittedJob {
             id: discovered,
             document_name,
+            warning,
         })
+    }
+
+    async fn capabilities(&self, printer: &str) -> AppResult<PrinterCapabilities> {
+        let mut caps = PrinterCapabilities {
+            printer: printer.to_string(),
+            ..Default::default()
+        };
+        // .NET System.Printing exposes the driver's declared capabilities
+        // (duplex/color/paper/bins) that the PowerShell *-Print* cmdlets don't.
+        let script = concat!(
+            "try { ",
+            "Add-Type -AssemblyName System.Printing; ",
+            "$server = New-Object System.Printing.PrintServer; ",
+            "$queue = $server.GetPrintQueue($env:KP_PRINTER); ",
+            "$swap = $queue.GetPrintCapabilities(); ",
+            "$obj = [pscustomobject]@{ ",
+            "Duplex = @($swap.DuplexingCapability | ForEach-Object { [string]$_ }); ",
+            "Color = @($swap.ColoredCapability | ForEach-Object { [string]$_ }); ",
+            "Paper = @($swap.PaperSizes | ForEach-Object { $_.PaperName }); ",
+            "Trays = @($swap.InputBins | ForEach-Object { [string]$_ }) }; ",
+            "$obj | ConvertTo-Json -Compress ",
+            "} catch { '{\"error\":true}' }"
+        );
+        let Ok(value) = run_powershell(script, &[("KP_PRINTER", printer)]).await else {
+            return Ok(caps);
+        };
+        if value.get("error").is_some() {
+            return Ok(caps);
+        }
+        let strings = |key: &str| -> Vec<String> {
+            value
+                .get(key)
+                .map(|v| match v {
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    Value::String(s) => vec![s.clone()],
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default()
+        };
+        caps.duplex = strings("Duplex")
+            .iter()
+            .filter_map(|s| normalize_duplex_token(s).map(|t| t.to_string()))
+            .collect();
+        caps.color_modes = strings("Color")
+            .iter()
+            .filter_map(|s| normalize_color_token(s).map(|t| t.to_string()))
+            .collect();
+        caps.paper_sizes = strings("Paper")
+            .iter()
+            .map(|s| normalize_paper_token(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        caps.trays = strings("Trays");
+        Ok(caps)
     }
 
     async fn is_job_active(&self, printer: &str, job: &SubmittedJob) -> AppResult<bool> {
@@ -248,5 +410,63 @@ impl PrintBackend for WindowsBackend {
             Some(id) => Ok(jobs.iter().any(|j| &j.id == id)),
             None => Ok(jobs.iter().any(|j| j.document_name.contains(&job.document_name))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolved() -> ResolvedPrintStyle {
+        ResolvedPrintStyle {
+            copies: 1,
+            collation: Collation::AsInPrinter,
+            color: ColorMode::AsInPrinter,
+            duplex: DuplexMode::AsInPrinter,
+            paper: PaperChoice::AsInPrinter,
+            tray: None,
+            orientation: OrientationMode::AsInDocument,
+            scale: ScaleMode::AsInPrinter,
+        }
+    }
+
+    #[test]
+    fn default_style_passes_no_settings() {
+        assert_eq!(build_sumatra_print_settings(&resolved()), "");
+    }
+
+    #[test]
+    fn full_style_maps_to_sumatra_tokens() {
+        let mut style = resolved();
+        style.copies = 3;
+        style.collation = Collation::ByPages;
+        style.duplex = DuplexMode::LongEdge;
+        style.color = ColorMode::Monochrome;
+        style.paper = PaperChoice::A4;
+        style.tray = Some("Tray2".to_string());
+        style.orientation = OrientationMode::Landscape;
+        style.scale = ScaleMode::Fit;
+        assert_eq!(
+            build_sumatra_print_settings(&style),
+            "3x,collate,duplexlong,monochrome,paper=A4,bin=Tray2,landscape,fit"
+        );
+    }
+
+    #[test]
+    fn copies_by_documents_uses_nocollate() {
+        let mut style = resolved();
+        style.copies = 2;
+        style.collation = Collation::ByDocuments;
+        assert_eq!(build_sumatra_print_settings(&style), "2x,nocollate");
+    }
+
+    #[test]
+    fn capability_token_normalisation() {
+        assert_eq!(normalize_duplex_token("TwoSidedLongEdge"), Some("long-edge"));
+        assert_eq!(normalize_duplex_token("OneSided"), Some("simplex"));
+        assert_eq!(normalize_color_token("Monochrome"), Some("monochrome"));
+        assert_eq!(normalize_color_token("Color"), Some("color"));
+        assert_eq!(normalize_paper_token("A4"), "a4");
+        assert_eq!(normalize_paper_token("Tabloid"), "tabloid");
     }
 }

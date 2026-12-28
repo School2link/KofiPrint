@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 use crate::converter;
 use crate::error::AppResult;
 use crate::models::{
-    BatchPhase, BatchState, ControlCommand, JobStatus, PrintJob, ProgressEvent, StartConfig,
+    resolve_print_style, BatchPhase, BatchState, ControlCommand, JobStatus, PostAction, PrintJob,
+    ProgressEvent, StartConfig,
 };
 use crate::printer::PrintBackend;
 
@@ -93,6 +94,14 @@ impl<B: PrintBackend> BatchEngine<B> {
             if let Some(job) = s.jobs.iter_mut().find(|j| j.id == job_id) {
                 job.status = JobStatus::Cancelled;
                 job.error = Some(note.to_string());
+            }
+        });
+    }
+
+    fn set_warning(&self, job_id: &str, warning: String) {
+        self.with_state(|s| {
+            if let Some(job) = s.jobs.iter_mut().find(|j| j.id == job_id) {
+                job.warning = Some(warning);
             }
         });
     }
@@ -242,6 +251,114 @@ impl<B: PrintBackend> BatchEngine<B> {
         self.cancel_requested
     }
 
+    /// Post‑print file action (copy/move/delete the *source* file) for a job
+    /// that reached a terminal Completed/Failed state. Never touches jobs
+    /// that were cancelled. Failures surface as a row warning, not an error.
+    async fn apply_post_processing(&self, job: &PrintJob, success: bool, config: &StartConfig) {
+        let post = &config.post_processing;
+        let action = if success { post.success } else { post.failure };
+        if action == PostAction::None {
+            return;
+        }
+        let source = job.path();
+        if !source.exists() {
+            self.set_warning(&job.id, "post‑processing skipped: source file no longer exists".to_string());
+            return;
+        }
+        let result: Result<Option<std::path::PathBuf>, String> = async {
+            match action {
+                PostAction::Delete => {
+                    tokio::fs::remove_file(&source)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(None)
+                }
+                PostAction::Copy | PostAction::Move => {
+                    let Some(target_dir) = post.target_dir.as_ref().filter(|d| !d.is_empty()) else {
+                        return Err("no target folder configured".to_string());
+                    };
+                    let target_dir = std::path::PathBuf::from(target_dir);
+                    tokio::fs::create_dir_all(&target_dir)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let stem = source
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".to_string());
+                    let ext = source
+                        .extension()
+                        .map(|e| format!(".{}", e.to_string_lossy()))
+                        .unwrap_or_default();
+                    let base_name = if post.suffix_printed {
+                        format!("{stem}_printed{ext}")
+                    } else {
+                        format!("{stem}{ext}")
+                    };
+                    let mut dest = target_dir.join(&base_name);
+                    if dest.exists() {
+                        let mut n = 1;
+                        loop {
+                            let candidate =
+                                target_dir.join(format!("{stem} ({n}){ext}"));
+                            if post.suffix_printed {
+                                let candidate =
+                                    target_dir.join(format!("{stem}_printed ({n}){ext}"));
+                                if !candidate.exists() {
+                                    dest = candidate;
+                                    break;
+                                }
+                            } else if !candidate.exists() {
+                                dest = candidate;
+                                break;
+                            }
+                            n += 1;
+                        }
+                    }
+                    if action == PostAction::Copy {
+                        tokio::fs::copy(&source, &dest)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        // rename() fails across volumes on Windows; fall back
+                        // to copy+delete.
+                        if tokio::fs::rename(&source, &dest).await.is_err() {
+                            tokio::fs::copy(&source, &dest)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            tokio::fs::remove_file(&source)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Ok(Some(dest))
+                }
+                PostAction::None => Ok(None),
+            }
+        }
+        .await;
+
+        match result {
+            Ok(Some(dest)) if action == PostAction::Move => {
+                let dest_display = dest.display().to_string();
+                let dest_name = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.with_state(|s| {
+                    if let Some(j) = s.jobs.iter_mut().find(|j| j.id == job.id) {
+                        j.source_path = dest_display;
+                        j.file_name = dest_name;
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.set_warning(&job.id, format!("post‑processing failed: {e}"));
+            }
+        }
+    }
+
     fn mark_remaining_cancelled(&self) {
         self.with_state(|s| {
             for job in s.jobs.iter_mut() {
@@ -283,6 +400,8 @@ impl<B: PrintBackend> BatchEngine<B> {
             let Some(job) = self.get_job(job_id) else {
                 continue;
             };
+            let effective_style = job.print_style.clone();
+            let resolved_style = resolve_print_style(&effective_style, &config.default_style);
             let is_last = index + 1 == job_ids.len();
 
             // --- Converting -------------------------------------------------
@@ -294,6 +413,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                 &temp_path,
                 index,
                 config.page_size,
+                &effective_style,
             );
             let pdf_path = match self.drive_with_control(convert_fut).await {
                 StepOutcome::Cancelled => {
@@ -304,6 +424,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                 StepOutcome::Done(Err(e)) => {
                     self.set_failed(job_id, e.to_string());
                     self.emit(Some(job_id.clone()), None, Some(format!("Failed: {e}")));
+                    self.apply_post_processing(&job, false, &config).await;
                     if !timing.continue_on_error {
                         cancelled = true;
                         break 'outer;
@@ -318,11 +439,11 @@ impl<B: PrintBackend> BatchEngine<B> {
             self.emit(Some(job_id.clone()), None, None);
             let backend = self.backend.clone();
             let printer_name = config.printer.clone();
-            let copies = timing.copies;
+            let resolved_for_submit = resolved_style.clone();
             let pdf_for_submit = pdf_path.clone();
             let submit_fut = async move {
                 backend
-                    .submit_pdf(&printer_name, copies, &pdf_for_submit)
+                    .submit_pdf(&printer_name, &resolved_for_submit, &pdf_for_submit)
                     .await
             };
             let submitted = match self.drive_with_control(submit_fut).await {
@@ -334,6 +455,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                 StepOutcome::Done(Err(e)) => {
                     self.set_failed(job_id, e.to_string());
                     self.emit(Some(job_id.clone()), None, Some(format!("Failed: {e}")));
+                    self.apply_post_processing(&job, false, &config).await;
                     if !timing.continue_on_error {
                         cancelled = true;
                         break 'outer;
@@ -342,6 +464,9 @@ impl<B: PrintBackend> BatchEngine<B> {
                 }
                 StepOutcome::Done(Ok(submitted)) => submitted,
             };
+            if let Some(warning) = &submitted.warning {
+                self.set_warning(job_id, warning.clone());
+            }
             self.set_spool_id(job_id, submitted.id.clone());
             self.emit(Some(job_id.clone()), None, None);
 
@@ -367,6 +492,7 @@ impl<B: PrintBackend> BatchEngine<B> {
                 StepOutcome::Done(Err(e)) => {
                     self.set_failed(job_id, e.to_string());
                     self.emit(Some(job_id.clone()), None, Some(format!("Failed: {e}")));
+                    self.apply_post_processing(&job, false, &config).await;
                     if !timing.continue_on_error {
                         cancelled = true;
                         break 'outer;
@@ -391,6 +517,7 @@ impl<B: PrintBackend> BatchEngine<B> {
             }
 
             self.set_status(job_id, JobStatus::Completed);
+            self.apply_post_processing(&job, true, &config).await;
             let (completed, total) =
                 self.with_state(|s| (s.jobs.iter().filter(|j| j.status == JobStatus::Completed).count(), s.jobs.len()));
             self.emit(
@@ -403,6 +530,77 @@ impl<B: PrintBackend> BatchEngine<B> {
         if cancelled {
             self.mark_remaining_cancelled();
         }
+
+        // Optional printed report page (successful batches only; a report
+        // failure is logged, never changes job outcomes).
+        if config.report_page && !cancelled {
+            let jobs_snapshot = self.with_state(|s| s.jobs.clone());
+            if !jobs_snapshot.is_empty() {
+                let mut lines = vec![
+                    "KofiPrint — print report".to_string(),
+                    format!("Printer: {}", config.printer),
+                    String::new(),
+                ];
+                for job in &jobs_snapshot {
+                    let pages = job
+                        .metadata
+                        .page_count
+                        .map(|n| format!("{n} pp"))
+                        .unwrap_or_else(|| "- pp".to_string());
+                    let status = format!("{:?}", job.status);
+                    lines.push(format!(
+                        "{} [{}] {} — {}",
+                        job.file_name, job.format.as_str(), pages, status
+                    ));
+                    if let Some(error) = &job.error {
+                        lines.push(format!("   error: {error}"));
+                    }
+                }
+                let report_path = temp_path.join("print-report.pdf");
+                match converter::make_text_pdf(&report_path, &lines, config.page_size) {
+                    Ok(report_pdf) => {
+                        let backend = self.backend.clone();
+                        let printer_name = config.printer.clone();
+                        let resolved = resolve_print_style(
+                            &config.default_style,
+                            &crate::models::PrintStyle::default(),
+                        );
+                        let mut resolved = resolved;
+                        resolved.copies = 1;
+                        let submit_fut = async move {
+                            backend
+                                .submit_pdf(&printer_name, &resolved, &report_pdf)
+                                .await
+                        };
+                        if let StepOutcome::Done(Ok(submitted)) =
+                            self.drive_with_control(submit_fut).await
+                        {
+                            let backend = self.backend.clone();
+                            let printer_name = config.printer.clone();
+                            let poll_ms = timing.poll_interval_ms;
+                            let timeout_s = timing.job_timeout_secs;
+                            let wait_fut = async move {
+                                backend
+                                    .wait_for_job_completion(
+                                        &printer_name,
+                                        &submitted,
+                                        poll_ms,
+                                        timeout_s,
+                                    )
+                                    .await
+                            };
+                            if let StepOutcome::Done(Err(e)) =
+                                self.drive_with_control(wait_fut).await
+                            {
+                                eprintln!("report page printing failed: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("could not generate report page: {e}"),
+                }
+            }
+        }
+
         self.paused = false;
         self.with_state(|s| {
             s.is_paused = false;
@@ -465,7 +663,7 @@ mod tests {
         async fn submit_pdf(
             &self,
             _printer: &str,
-            _copies: u32,
+            _style: &crate::models::ResolvedPrintStyle,
             pdf_path: &std::path::Path,
         ) -> AppResult<SubmittedJob> {
             let document_name = pdf_path
@@ -491,6 +689,7 @@ mod tests {
             Ok(SubmittedJob {
                 id: Some(id),
                 document_name,
+                warning: None,
             })
         }
 
@@ -565,10 +764,13 @@ mod tests {
                 poll_interval_ms: 10,
                 job_timeout_secs: 30,
                 continue_on_error: true,
-                copies: 1,
             },
             page_size: PageSize::A4,
+            default_style: crate::models::PrintStyle::default(),
+            report_page: false,
+            post_processing: crate::models::PostProcessingSettings::default(),
             per_job_delays: Vec::new(),
+            per_job_styles: Vec::new(),
         }
     }
 

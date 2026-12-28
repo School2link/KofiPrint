@@ -35,6 +35,8 @@
         <span>Continue on error</span>
         <input id="continueCheckbox" type="checkbox" checked aria-label="Continue on error" />
       </label>
+
+      <button id="settingsBtn" type="button" title="Default print styles and saved settings">⚙ Settings</button>
     </header>
 
     <div id="warnings" class="warnings" hidden></div>
@@ -43,31 +45,49 @@
     <main>
       <section id="dropzone" class="dropzone" aria-label="File queue">
         <p>
-          Drag &amp; drop <strong>.pdf</strong>, <strong>.docx</strong>, <strong>.png</strong> or
+          Drag &amp; drop or paste (Ctrl+V) <strong>.pdf</strong>, <strong>.docx</strong>, <strong>.png</strong> or
           <strong>.jpg</strong> files here, or use:
         </p>
-        <div class="row-inline">
+        <div class="row-inline wrap">
           <button id="addFilesBtn" type="button">Add Files…</button>
           <button id="addFolderBtn" type="button">Add Folder…</button>
+          <button id="pasteBtn" type="button">Paste files</button>
+          <button id="importListBtn" type="button">Import list…</button>
+          <button id="exportListBtn" type="button">Export list…</button>
+          <label class="field checkbox inline">
+            <input id="recursiveCheckbox" type="checkbox" aria-label="Include subfolders" />
+            <span>Include subfolders</span>
+          </label>
           <button id="clearBtn" type="button" class="danger-ghost">Clear queue</button>
         </div>
       </section>
+
+      <div id="bulkBar" class="bulk-bar" hidden>
+        <span id="bulkText" class="bulk-text">0 selected</span>
+        <button id="bulkStyleBtn" type="button">Apply print style…</button>
+        <button id="bulkMoveUpBtn" type="button">Move up</button>
+        <button id="bulkMoveDownBtn" type="button">Move down</button>
+        <button id="bulkRemoveBtn" type="button" class="danger-ghost">Remove selected</button>
+        <button id="bulkClearBtn" type="button">Clear selection</button>
+      </div>
 
       <section class="queue-wrap">
         <table class="queue">
           <thead>
             <tr>
+              <th class="col-select"><span class="sr-only">Select</span></th>
               <th class="col-order">#</th>
               <th>Filename</th>
-              <th class="col-format">Format</th>
+              <th class="col-format">Format / Pages</th>
+              <th class="col-style">Print style</th>
               <th class="col-delay">Delay override (s)</th>
               <th class="col-status">Status</th>
-              <th class="col-actions">Order</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody id="queueBody"></tbody>
         </table>
-        <p id="queueEmpty" class="queue-empty">Queue is empty — add files to get started.</p>
+        <p id="queueEmpty" class="queue-empty">Queue is empty — add files to get started. Tip: Ctrl+click rows to select several files.</p>
       </section>
     </main>
 
@@ -77,6 +97,7 @@
         <button id="pauseBtn" type="button" disabled>Pause</button>
         <button id="skipBtn" type="button" disabled>Skip Wait</button>
         <button id="cancelBtn" type="button" class="danger">Cancel</button>
+        <button id="exportReportBtn" type="button" disabled>Export report…</button>
       </div>
       <div class="progress-area">
         <div class="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progressTrack">
@@ -86,6 +107,85 @@
       </div>
       <p id="messageText" class="message" aria-live="polite"></p>
     </footer>
+
+    <!-- Per-file print style editor -->
+    <div id="styleModal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="styleModalTitle">
+        <div class="modal-head">
+          <h2 id="styleModalTitle">Print style</h2>
+          <button id="styleModalClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+        <div id="styleFormContainer"></div>
+        <p id="styleSummary" class="style-summary"></p>
+        <p id="styleCapsNote" class="style-caps-note" hidden></p>
+        <div class="modal-actions">
+          <button id="styleCancelBtn" type="button">Cancel</button>
+          <button id="styleSaveBtn" type="button" class="primary">Apply to selected</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- App settings -->
+    <div id="settingsModal" class="modal-backdrop" hidden>
+      <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+        <div class="modal-head">
+          <h2 id="settingsModalTitle">Settings — defaults are saved on this device</h2>
+          <button id="settingsClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+
+        <h3>Timing</h3>
+        <div class="form-grid">
+          <label class="field"><span>Post-job delay (s)</span><input id="setDelay" type="number" min="0" step="1" /></label>
+          <label class="field"><span>Spooler poll interval (ms)</span><input id="setPoll" type="number" min="100" step="100" /></label>
+          <label class="field"><span>Job timeout (s)</span><input id="setTimeout" type="number" min="30" step="30" /></label>
+          <label class="field checkbox inline"><input id="setContinue" type="checkbox" /><span>Continue on error</span></label>
+          <label class="field checkbox inline"><input id="setRecursive" type="checkbox" /><span>Include subfolders when adding folders</span></label>
+          <label class="field checkbox inline"><input id="setReport" type="checkbox" /><span>Print a report page at the end of a successful batch</span></label>
+        </div>
+
+        <h3>Default print style</h3>
+        <div id="settingsStyleContainer"></div>
+
+        <h3>After printing</h3>
+        <div class="form-grid">
+          <label class="field"><span>On success</span>
+            <select id="setPostSuccess">
+              <option value="none">Do nothing</option>
+              <option value="copy">Copy file to…</option>
+              <option value="move">Move file to…</option>
+              <option value="delete">Delete file</option>
+            </select>
+          </label>
+          <label class="field"><span>On failure</span>
+            <select id="setPostFailure">
+              <option value="none">Do nothing</option>
+              <option value="copy">Copy file to…</option>
+              <option value="move">Move file to…</option>
+              <option value="delete">Delete file</option>
+            </select>
+          </label>
+          <label class="field grow"><span>Target folder (copy/move)</span>
+            <span class="row-inline">
+              <input id="setPostTarget" type="text" placeholder="No folder chosen" />
+              <button id="setPostTargetBtn" type="button" class="small">Browse…</button>
+            </span>
+          </label>
+          <label class="field checkbox inline"><input id="setPostSuffix" type="checkbox" /><span>Rename copies/moves with “_printed” suffix</span></label>
+        </div>
+
+        <div class="modal-actions spread">
+          <span class="row-inline">
+            <button id="settingsExportBtn" type="button">Export profile…</button>
+            <button id="settingsImportBtn" type="button">Import profile…</button>
+            <button id="settingsResetBtn" type="button" class="danger-ghost">Reset defaults</button>
+          </span>
+          <span class="row-inline">
+            <button id="settingsCancelBtn" type="button">Cancel</button>
+            <button id="settingsSaveBtn" type="button" class="primary">Save settings</button>
+          </span>
+        </div>
+      </div>
+    </div>
 
     <script src="./main.js" defer></script>
   </body>
