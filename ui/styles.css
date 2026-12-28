@@ -318,4 +318,18 @@ button.file-open:hover { color: var(--accent); text-decoration: underline; }
   gap: 6px;
   flex-wrap: wrap;
 }
-.layout-fields[hidden], .caps-hidden { display: none; }
+.layout-fields[hidden], .caps-hidden, .field[hidden] { display: none; }
+
+/* --- Resizable queue columns, profile search, status control --- */
+.profile-left { flex: 1 1 320px; }
+.profile-search { padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit; font-size: 12px; min-width: 150px; }
+table.queue.cols-fixed { table-layout: fixed; }
+table.queue.cols-fixed th, table.queue.cols-fixed td { overflow: hidden; text-overflow: ellipsis; }
+table.queue th { position: relative; }
+.col-resizer {
+  position: absolute; top: 0; right: 0; width: 7px; height: 100%;
+  cursor: col-resize; user-select: none; touch-action: none;
+}
+.col-resizer:hover, .col-resizer.dragging { background: var(--accent); opacity: 0.45; }
+table.queue th.auto-fit-hint { cursor: pointer; }
+.bulk-bar select { padding: 3px 8px; font-size: 12px; }

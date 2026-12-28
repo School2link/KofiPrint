@@ -221,6 +221,18 @@ fn default_watermark_opacity() -> u8 {
     35
 }
 
+fn default_page_number_format() -> String {
+    "{page} / {total}".to_string()
+}
+
+fn default_page_number_position() -> WatermarkPosition {
+    WatermarkPosition::BottomCenter
+}
+
+fn default_page_number_start() -> u32 {
+    1
+}
+
 /// Per‑file (or default) print style. `AsIn*`/`None` fields mean "inherit":
 /// another style layer's value, and ultimately the printer's own default.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,6 +288,31 @@ pub struct PrintStyle {
     pub watermark_position: WatermarkPosition,
     #[serde(default = "default_watermark_opacity")]
     pub watermark_opacity: u8,
+    /// Custom page margins (mm) for N-Up / Booklet sheets. `None` = 12.7 mm.
+    #[serde(default)]
+    pub margin_top_mm: Option<f32>,
+    #[serde(default)]
+    pub margin_bottom_mm: Option<f32>,
+    #[serde(default)]
+    pub margin_left_mm: Option<f32>,
+    #[serde(default)]
+    pub margin_right_mm: Option<f32>,
+    /// Distance of the watermark from the page edge (mm). `None` = 8.5 mm.
+    #[serde(default)]
+    pub watermark_margin_mm: Option<f32>,
+    /// Draw automatic page numbers on every output page.
+    #[serde(default)]
+    pub page_numbers: bool,
+    /// Supports `{page}`, `{total}`, `{filename}` placeholders.
+    #[serde(default = "default_page_number_format")]
+    pub page_number_format: String,
+    #[serde(default = "default_page_number_position")]
+    pub page_number_position: WatermarkPosition,
+    /// Distance of the page number from the page edge (mm). `None` = 8.5 mm.
+    #[serde(default)]
+    pub page_number_margin_mm: Option<f32>,
+    #[serde(default = "default_page_number_start")]
+    pub page_number_start: u32,
 }
 
 fn default_two() -> u32 {
@@ -310,6 +347,16 @@ impl Default for PrintStyle {
             watermark_text: String::new(),
             watermark_position: WatermarkPosition::Diagonal,
             watermark_opacity: 35,
+            margin_top_mm: None,
+            margin_bottom_mm: None,
+            margin_left_mm: None,
+            margin_right_mm: None,
+            watermark_margin_mm: None,
+            page_numbers: false,
+            page_number_format: default_page_number_format(),
+            page_number_position: WatermarkPosition::BottomCenter,
+            page_number_margin_mm: None,
+            page_number_start: 1,
         }
     }
 }
@@ -409,6 +456,30 @@ pub fn merge_print_style(overrides: &PrintStyle, defaults: &PrintStyle) -> Print
             overrides.watermark_opacity
         } else {
             defaults.watermark_opacity
+        },
+        margin_top_mm: overrides.margin_top_mm.or(defaults.margin_top_mm),
+        margin_bottom_mm: overrides.margin_bottom_mm.or(defaults.margin_bottom_mm),
+        margin_left_mm: overrides.margin_left_mm.or(defaults.margin_left_mm),
+        margin_right_mm: overrides.margin_right_mm.or(defaults.margin_right_mm),
+        watermark_margin_mm: overrides.watermark_margin_mm.or(defaults.watermark_margin_mm),
+        page_numbers: overrides.page_numbers || defaults.page_numbers,
+        page_number_format: if overrides.page_numbers
+            && !overrides.page_number_format.trim().is_empty()
+        {
+            overrides.page_number_format.clone()
+        } else {
+            defaults.page_number_format.clone()
+        },
+        page_number_position: if overrides.page_numbers {
+            overrides.page_number_position
+        } else {
+            defaults.page_number_position
+        },
+        page_number_margin_mm: overrides.page_number_margin_mm.or(defaults.page_number_margin_mm),
+        page_number_start: if overrides.page_numbers {
+            overrides.page_number_start.max(1)
+        } else {
+            defaults.page_number_start.max(1)
         },
     }
 }
@@ -651,12 +722,27 @@ impl PrintJob {
     }
 }
 
+/// "Every N pages/copies, wait M seconds" pacing rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelayInterval {
+    #[serde(default)]
+    pub every: u32,
+    #[serde(default)]
+    pub delay_secs: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimingConfig {
     pub post_job_delay_secs: u32,
     pub poll_interval_ms: u64,
     pub job_timeout_secs: u64,
     pub continue_on_error: bool,
+    /// Wait `delay_secs` after every full `every` pages of a job.
+    #[serde(default)]
+    pub delay_every_pages: Option<DelayInterval>,
+    /// Wait `delay_secs` after every full `every` copies of a job.
+    #[serde(default)]
+    pub delay_every_copies: Option<DelayInterval>,
 }
 
 impl Default for TimingConfig {
@@ -666,7 +752,28 @@ impl Default for TimingConfig {
             poll_interval_ms: 1000,
             job_timeout_secs: 600,
             continue_on_error: true,
+            delay_every_pages: None,
+            delay_every_copies: None,
         }
+    }
+}
+
+impl TimingConfig {
+    /// Extra cooldown for a job with `pages` pages and `copies` copies.
+    /// Each complete block of `every` pages/copies adds its interval delay.
+    pub fn interval_delay_secs(&self, pages: u32, copies: u32) -> u32 {
+        let mut extra = 0u32;
+        if let Some(rule) = &self.delay_every_pages {
+            if rule.every > 0 && pages >= rule.every {
+                extra = extra.saturating_add((pages / rule.every).saturating_mul(rule.delay_secs));
+            }
+        }
+        if let Some(rule) = &self.delay_every_copies {
+            if rule.every > 0 && copies >= rule.every {
+                extra = extra.saturating_add((copies / rule.every).saturating_mul(rule.delay_secs));
+            }
+        }
+        extra
     }
 }
 

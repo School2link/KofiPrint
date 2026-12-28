@@ -40,9 +40,13 @@
     </header>
 
     <div id="profileBar" class="profile-bar">
-      <div id="profileTabs" class="profile-tabs" role="tablist" aria-label="Print profiles"></div>
+      <div class="row-inline wrap profile-left">
+        <div id="profileTabs" class="profile-tabs" role="tablist" aria-label="Print profiles"></div>
+        <input id="profileSearch" type="search" class="profile-search" placeholder="Search profiles…" aria-label="Search profiles" />
+      </div>
       <div class="profile-actions">
         <button id="newProfileBtn" type="button" class="small">+ New Profile</button>
+        <button id="copySettingsBtn" type="button" class="small">Copy settings…</button>
         <button id="renameProfileBtn" type="button" class="small">Rename</button>
         <button id="deleteProfileBtn" type="button" class="small danger-ghost">Delete</button>
         <button id="saveWorkspaceBtn" type="button" class="small">Save Profile…</button>
@@ -69,6 +73,7 @@
         </p>
         <div class="row-inline wrap">
           <button id="addFilesBtn" type="button">Add Files…</button>
+          <button id="addFilesNewProfileBtn" type="button" title="Put the chosen files into a new profile">Open files in new profile…</button>
           <button id="addFolderBtn" type="button">Add Folder…</button>
           <button id="pasteBtn" type="button">Paste files</button>
           <button id="importListBtn" type="button">Import list…</button>
@@ -84,6 +89,15 @@
       <div id="bulkBar" class="bulk-bar" hidden>
         <span id="bulkText" class="bulk-text">0 selected</span>
         <button id="bulkStyleBtn" type="button">Apply print style…</button>
+        <span class="row-inline">
+          <select id="bulkStatusSelect" aria-label="Set status for selected files">
+            <option value="queued">Reset to Queued</option>
+            <option value="completed">Mark Completed</option>
+            <option value="failed">Mark Failed</option>
+            <option value="cancelled">Mark Cancelled</option>
+          </select>
+          <button id="bulkStatusBtn" type="button" title="Change the status of the selected files (paused or idle)">Set status</button>
+        </span>
         <button id="bulkMoveUpBtn" type="button">Move up</button>
         <button id="bulkMoveDownBtn" type="button">Move down</button>
         <button id="bulkRemoveBtn" type="button" class="danger-ghost">Remove selected</button>
@@ -114,7 +128,7 @@
           </thead>
           <tbody id="queueBody"></tbody>
         </table>
-        <p id="queueEmpty" class="queue-empty">Queue is empty — add files to get started. Tip: Ctrl+click rows to select several files.</p>
+        <p id="queueEmpty" class="queue-empty">Queue is empty — add files to get started. Tip: click a row, Ctrl+click to add, Shift+click for a range, Ctrl+A to select all, Ctrl+↑/↓ to step through rows. Drag column borders to resize; click a column header to fit it.</p>
       </section>
     </main>
 
@@ -162,10 +176,23 @@
         </div>
 
         <h3>Timing</h3>
+        <p class="muted-note">Interval delays add a cooldown after each file for every complete block of N pages or N copies.</p>
         <div class="form-grid">
           <label class="field"><span>Post-job delay (s)</span><input id="setDelay" type="number" min="0" step="1" /></label>
           <label class="field"><span>Spooler poll interval (ms)</span><input id="setPoll" type="number" min="100" step="100" /></label>
           <label class="field"><span>Job timeout (s)</span><input id="setTimeout" type="number" min="30" step="30" /></label>
+          <label class="field"><span>Delay every N pages (pages / seconds)</span>
+            <span class="row-inline">
+              <input id="setPagesEvery" type="number" min="1" step="1" placeholder="e.g. 20" aria-label="Delay every N pages" />
+              <input id="setPagesDelay" type="number" min="0" step="1" placeholder="e.g. 60" aria-label="Seconds to wait per N pages" />
+            </span>
+          </label>
+          <label class="field"><span>Delay every N copies (copies / seconds)</span>
+            <span class="row-inline">
+              <input id="setCopiesEvery" type="number" min="1" step="1" placeholder="e.g. 10" aria-label="Delay every N copies" />
+              <input id="setCopiesDelay" type="number" min="0" step="1" placeholder="e.g. 40" aria-label="Seconds to wait per N copies" />
+            </span>
+          </label>
           <label class="field checkbox inline"><input id="setContinue" type="checkbox" /><span>Continue on error</span></label>
           <label class="field checkbox inline"><input id="setRecursive" type="checkbox" /><span>Include subfolders when adding folders</span></label>
           <label class="field checkbox inline"><input id="setReport" type="checkbox" /><span>Print a report page at the end of a successful batch</span></label>
@@ -179,6 +206,7 @@
 
         <h3>Default print style</h3>
         <div id="settingsStyleContainer"></div>
+        <p class="muted-note" id="profilesLocationNote"></p>
 
         <h3>After printing</h3>
         <div class="form-grid">
@@ -278,6 +306,25 @@
       </div>
     </div>
 
+    <!-- Copy settings between profiles -->
+    <div id="copySettingsModal" class="modal-backdrop" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="copySettingsModalTitle">
+        <div class="modal-head">
+          <h2 id="copySettingsModalTitle">Copy profile settings</h2>
+          <button id="copySettingsClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+        <p class="muted-note">Copy the printer, timing, default print style and after-printing settings from one profile to another. The target profile keeps its name and file queue.</p>
+        <div class="form-grid">
+          <label class="field grow"><span>From profile</span><select id="copySourceSelect"></select></label>
+          <label class="field grow"><span>To profile</span><select id="copyTargetSelect"></select></label>
+        </div>
+        <div class="modal-actions">
+          <button id="copySettingsCancel" type="button">Cancel</button>
+          <button id="copySettingsApply" type="button" class="primary">Copy settings</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Profile name prompt modal -->
     <div id="profileNameModal" class="modal-backdrop" hidden>
       <div class="modal" role="dialog" aria-modal="true" aria-labelledby="profileNameModalTitle">
@@ -290,9 +337,11 @@
             <span>Profile name</span>
             <input id="profileNameInput" type="text" placeholder="e.g. Invoices - Tray 2" />
           </label>
-          <label id="profileDupWrap" class="field checkbox inline">
-            <input id="profileDupCheckbox" type="checkbox" checked />
-            <span>Copy current profile's printer &amp; default settings</span>
+          <label class="field grow">
+            <span>Copy settings from</span>
+            <select id="profileCopySource">
+              <option value="">None (app defaults)</option>
+            </select>
           </label>
         </div>
         <div class="modal-actions">

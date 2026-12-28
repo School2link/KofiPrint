@@ -552,7 +552,14 @@ impl<B: PrintBackend> BatchEngine<B> {
             let is_last = !self.with_state(|s| {
                 s.jobs.iter().any(|j| j.id != *job_id && j.status == JobStatus::Queued)
             });
-            let delay = job.per_job_delay_secs.unwrap_or(timing.post_job_delay_secs);
+            let interval_delay = timing.interval_delay_secs(
+                job.metadata.page_count.unwrap_or(0),
+                resolved_style.copies.max(1),
+            );
+            let delay = job
+                .per_job_delay_secs
+                .unwrap_or(timing.post_job_delay_secs)
+                .saturating_add(interval_delay);
             let skipped = self.skip_requested;
             self.skip_requested = false;
             if delay > 0 && !is_last && !skipped {
@@ -839,6 +846,8 @@ mod tests {
                 poll_interval_ms: 10,
                 job_timeout_secs: 30,
                 continue_on_error: true,
+                delay_every_pages: None,
+                delay_every_copies: None,
             },
             page_size: PageSize::A4,
             default_style: crate::models::PrintStyle::default(),

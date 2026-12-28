@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
 use crate::engine::BatchEngine;
@@ -1056,6 +1056,7 @@ pub fn create_profile(
     state: State<'_, AppState>,
     name: String,
     duplicate_from_active: bool,
+    source_profile_id: Option<String>,
 ) -> Result<ProfilesOverview, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -1071,10 +1072,14 @@ pub fn create_profile(
     {
         let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
         let active_id = state.active_id();
-        let mut data = if duplicate_from_active {
+        let src_id = source_profile_id
+            .as_deref()
+            .filter(|sid| guard.iter().any(|p| p.data.id == *sid))
+            .unwrap_or(active_id.as_str());
+        let mut data = if source_profile_id.is_some() || duplicate_from_active {
             let src = guard
                 .iter()
-                .find(|p| p.data.id == active_id)
+                .find(|p| p.data.id == src_id)
                 .unwrap_or(&guard[0]);
             let mut d = src.data.clone();
             d.jobs = Vec::new();
@@ -1093,6 +1098,218 @@ pub fn create_profile(
         .expect("active profile mutex poisoned") = id;
     state.persist(&app);
     Ok(state.overview())
+}
+
+/// Copy printer, timing, default style and post-processing from one profile
+/// into another (the queue and name of the target stay untouched).
+#[tauri::command]
+pub fn apply_profile_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_profile_id: String,
+    target_profile_id: String,
+) -> Result<ProfilesOverview, String> {
+    if source_profile_id == target_profile_id {
+        return Err("choose two different profiles".to_string());
+    }
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let src = guard
+            .iter()
+            .find(|p| p.data.id == source_profile_id)
+            .ok_or_else(|| "source profile not found".to_string())?
+            .data
+            .clone();
+        let target = guard
+            .iter_mut()
+            .find(|p| p.data.id == target_profile_id)
+            .ok_or_else(|| "target profile not found".to_string())?;
+        if target
+            .batch
+            .lock()
+            .expect("batch state mutex poisoned")
+            .is_running()
+        {
+            return Err("cannot change settings of a profile while it is printing".to_string());
+        }
+        target.data.printer = src.printer;
+        target.data.timing = src.timing;
+        target.data.default_style = src.default_style;
+        target.data.recursive_folders = src.recursive_folders;
+        target.data.report_page = src.report_page;
+        target.data.remove_printed_items = src.remove_printed_items;
+        target.data.post_processing = src.post_processing;
+    }
+    state.persist(&app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn get_profiles_location(app: AppHandle) -> Result<String, String> {
+    profiles::profiles_path(&app)
+        .map(|p| p.display().to_string())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_jobs_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    status: String,
+) -> Result<ProgressEvent, String> {
+    if state.is_running() && !state.is_paused() {
+        return Err("pause printing before changing file status".to_string());
+    }
+    let new_status = match status.as_str() {
+        "queued" => JobStatus::Queued,
+        "completed" => JobStatus::Completed,
+        "failed" => JobStatus::Failed,
+        "cancelled" => JobStatus::Cancelled,
+        other => return Err(format!("unknown status: {other}")),
+    };
+    let paused = state.is_running() && state.is_paused();
+    let id_set: HashSet<String> = ids.into_iter().collect();
+    let batch = state.active_batch();
+    let snapshot = {
+        let mut guard = batch.lock().expect("batch state mutex poisoned");
+        let mut changed = 0usize;
+        for job in guard.jobs.iter_mut() {
+            if !id_set.contains(&job.id) {
+                continue;
+            }
+            // Never override a file that is actively being processed.
+            if paused
+                && matches!(
+                    job.status,
+                    JobStatus::Converting | JobStatus::Spooling | JobStatus::WaitingCooldown
+                )
+            {
+                continue;
+            }
+            job.status = new_status;
+            match new_status {
+                JobStatus::Queued => {
+                    job.error = None;
+                    job.warning = None;
+                    job.spool_job_id = None;
+                }
+                JobStatus::Completed => {
+                    job.error = None;
+                    job.warning = None;
+                }
+                JobStatus::Failed => {
+                    if job.error.is_none() {
+                        job.error = Some("marked as failed by user".to_string());
+                    }
+                }
+                JobStatus::Cancelled => {
+                    if job.error.is_none() {
+                        job.error = Some("marked as cancelled by user".to_string());
+                    }
+                }
+            }
+            changed += 1;
+        }
+        if changed == 0 {
+            return Err("no selected files could change status".to_string());
+        }
+        if !paused && matches!(guard.phase, BatchPhase::Done | BatchPhase::Cancelled) {
+            guard.phase = BatchPhase::Idle;
+        }
+        guard.snapshot(None, None, None)
+    };
+    state.persist(&app);
+    let _ = app.emit("batch://progress", snapshot.clone());
+    Ok(snapshot)
+}
+
+fn unique_profile_id() -> String {
+    format!(
+        "prof-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+/// Create a new profile that contains the given files and make it active.
+/// Used by "Open with KofiPrint" and by the "Open in new profile" button.
+fn create_profile_with_files_inner(
+    app: &AppHandle,
+    state: &AppState,
+    name: Option<String>,
+    paths: Vec<String>,
+    recursive: bool,
+) -> Result<ProfilesOverview, String> {
+    let mut rejected = Vec::new();
+    let jobs = jobs_from_inputs(&paths, recursive, &mut rejected);
+    if jobs.is_empty() {
+        let detail = if rejected.is_empty() {
+            "no supported files found".to_string()
+        } else {
+            rejected.join("; ")
+        };
+        return Err(detail);
+    }
+    let derived_name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| {
+        jobs.first()
+            .and_then(|j| j.path().parent().map(|p| p.to_path_buf()))
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|n| !n.trim().is_empty())
+            .map(|folder| format!("Opened: {folder}"))
+            .unwrap_or_else(|| "Opened files".to_string())
+    });
+    let id = unique_profile_id();
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let active_id = state.active_id();
+        let mut data = guard
+            .iter()
+            .find(|p| p.data.id == active_id)
+            .map(|p| p.data.clone())
+            .unwrap_or_else(|| profiles::default_profile_from_settings(&AppSettings::default()));
+        data.id = id.clone();
+        data.name = derived_name;
+        data.priority_order = guard.len();
+        data.jobs = jobs;
+        guard.push(ProfileEntry::from_data(data));
+    }
+    *state
+        .active_profile_id
+        .lock()
+        .expect("active profile mutex poisoned") = id;
+    state.persist(app);
+    Ok(state.overview())
+}
+
+#[tauri::command]
+pub fn create_profile_with_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: Option<String>,
+    paths: Vec<String>,
+    recursive: bool,
+) -> Result<ProfilesOverview, String> {
+    create_profile_with_files_inner(&app, &state, name, paths, recursive)
+}
+
+/// When KofiPrint is launched with file paths ("Open with", command line or
+/// file association), put those files into a fresh profile.
+pub fn open_launch_files(app: &AppHandle) {
+    let paths: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .filter(|a| Path::new(a).is_file())
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    if let Err(e) = create_profile_with_files_inner(app, &state, None, paths, true) {
+        eprintln!("could not open launch files: {e}");
+    }
 }
 
 #[tauri::command]

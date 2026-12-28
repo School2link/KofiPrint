@@ -19,6 +19,7 @@ pub fn run() {
         .setup(|app| {
             let state = app.state::<AppState>();
             state.load_from_disk(app.handle());
+            commands::open_launch_files(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -65,6 +66,10 @@ pub fn run() {
             commands::export_workspace_profile,
             commands::import_workspace_profile,
             commands::start_all_profiles,
+            commands::apply_profile_settings,
+            commands::get_profiles_location,
+            commands::set_jobs_status,
+            commands::create_profile_with_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running KofiPrint Batch Print");

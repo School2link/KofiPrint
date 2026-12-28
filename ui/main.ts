@@ -68,6 +68,16 @@ interface PrintStyle {
   watermark_text: string;
   watermark_position: WatermarkPosition;
   watermark_opacity: number;
+  margin_top_mm: number | null;
+  margin_bottom_mm: number | null;
+  margin_left_mm: number | null;
+  margin_right_mm: number | null;
+  watermark_margin_mm: number | null;
+  page_numbers: boolean;
+  page_number_format: string;
+  page_number_position: WatermarkPosition;
+  page_number_margin_mm: number | null;
+  page_number_start: number;
 }
 
 interface PostProcessingSettings {
@@ -77,11 +87,18 @@ interface PostProcessingSettings {
   suffix_printed: boolean;
 }
 
+interface DelayInterval {
+  every: number;
+  delay_secs: number;
+}
+
 interface TimingConfig {
   post_job_delay_secs: number;
   poll_interval_ms: number;
   job_timeout_secs: number;
   continue_on_error: boolean;
+  delay_every_pages: DelayInterval | null;
+  delay_every_copies: DelayInterval | null;
 }
 
 interface AppSettings {
@@ -235,12 +252,29 @@ const profilesModalCancel = $<HTMLButtonElement>("profilesModalCancel");
 const multiPrinterModeSelect = $<HTMLSelectElement>("multiPrinterModeSelect");
 const profilesOrderBody = $<HTMLTableSectionElement>("profilesOrderBody");
 const startAllProfilesBtn = $<HTMLButtonElement>("startAllProfilesBtn");
+const profileSearch = $<HTMLInputElement>("profileSearch");
+const addFilesNewProfileBtn = $<HTMLButtonElement>("addFilesNewProfileBtn");
+const copySettingsBtn = $<HTMLButtonElement>("copySettingsBtn");
+const copySettingsModal = $<HTMLDivElement>("copySettingsModal");
+const copySettingsClose = $<HTMLButtonElement>("copySettingsClose");
+const copySettingsCancel = $<HTMLButtonElement>("copySettingsCancel");
+const copySettingsApply = $<HTMLButtonElement>("copySettingsApply");
+const copySourceSelect = $<HTMLSelectElement>("copySourceSelect");
+const copyTargetSelect = $<HTMLSelectElement>("copyTargetSelect");
+const bulkStatusSelect = $<HTMLSelectElement>("bulkStatusSelect");
+const bulkStatusBtn = $<HTMLButtonElement>("bulkStatusBtn");
+const setPagesEvery = $<HTMLInputElement>("setPagesEvery");
+const setPagesDelay = $<HTMLInputElement>("setPagesDelay");
+const setCopiesEvery = $<HTMLInputElement>("setCopiesEvery");
+const setCopiesDelay = $<HTMLInputElement>("setCopiesDelay");
+const profilesLocationNote = $<HTMLParagraphElement>("profilesLocationNote");
+const confirmModalTitle = $<HTMLHeadingElement>("confirmModalTitle");
+const confirmModalText = $<HTMLParagraphElement>("confirmModalText");
 const profileNameModal = $<HTMLDivElement>("profileNameModal");
 const profileNameModalTitle = $<HTMLHeadingElement>("profileNameModalTitle");
 const profileNameClose = $<HTMLButtonElement>("profileNameClose");
 const profileNameInput = $<HTMLInputElement>("profileNameInput");
-const profileDupWrap = $<HTMLLabelElement>("profileDupWrap");
-const profileDupCheckbox = $<HTMLInputElement>("profileDupCheckbox");
+const profileCopySource = $<HTMLSelectElement>("profileCopySource");
 const profileNameCancel = $<HTMLButtonElement>("profileNameCancel");
 const profileNameSave = $<HTMLButtonElement>("profileNameSave");
 const progressTrack = $<HTMLDivElement>("progressTrack");
@@ -326,6 +360,16 @@ function defaultStyle(): PrintStyle {
     watermark_text: "",
     watermark_position: "diagonal",
     watermark_opacity: 35,
+    margin_top_mm: null,
+    margin_bottom_mm: null,
+    margin_left_mm: null,
+    margin_right_mm: null,
+    watermark_margin_mm: null,
+    page_numbers: false,
+    page_number_format: "{page} / {total}",
+    page_number_position: "bottom_center",
+    page_number_margin_mm: null,
+    page_number_start: 1,
   };
 }
 
@@ -337,6 +381,8 @@ function defaultSettings(): AppSettings {
       poll_interval_ms: 1000,
       job_timeout_secs: 600,
       continue_on_error: true,
+      delay_every_pages: null,
+      delay_every_copies: null,
     },
     default_style: { ...defaultStyle(), copies: 1 },
     last_printer: null,
@@ -418,6 +464,27 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+// --- Confirmation dialog -----------------------------------------------------
+let confirmResolver: ((ok: boolean) => void) | null = null;
+
+function confirmAction(title: string, text: string, okLabel: string, danger = true): Promise<boolean> {
+  confirmModalTitle.textContent = title;
+  confirmModalText.textContent = text;
+  confirmOkBtn.textContent = okLabel;
+  confirmOkBtn.className = danger ? "danger" : "primary";
+  confirmModal.hidden = false;
+  return new Promise<boolean>((resolve) => {
+    confirmResolver = resolve;
+  });
+}
+
+function answerConfirm(ok: boolean): void {
+  confirmModal.hidden = true;
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  resolver?.(ok);
+}
+
 function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -474,6 +541,17 @@ function summarizeStyle(style: PrintStyle, fallback: PrintStyle): string {
   if (style.cut_marks || fallback.cut_marks) tokens.push("Cut marks");
   const effWm = style.watermark_text.trim() || fallback.watermark_text.trim();
   if (effWm) tokens.push(`Watermark: "${effWm}"`);
+  const marginVals = [
+    style.margin_top_mm ?? fallback.margin_top_mm,
+    style.margin_bottom_mm ?? fallback.margin_bottom_mm,
+    style.margin_left_mm ?? fallback.margin_left_mm,
+    style.margin_right_mm ?? fallback.margin_right_mm,
+  ];
+  if (marginVals.some((v) => v !== null && v !== undefined)) tokens.push("Custom margins");
+  if (style.page_numbers || fallback.page_numbers) {
+    const fmt = (style.page_numbers ? style.page_number_format : fallback.page_number_format) || "{page}";
+    tokens.push(`Page numbers: ${fmt}`);
+  }
   const effCover = style.cover_page !== "none" ? style.cover_page : fallback.cover_page;
   if (effCover === "blank") tokens.push("Blank cover");
   else if (effCover === "filename") tokens.push("Filename cover");
@@ -786,6 +864,8 @@ function createStyleForm(
     initial.watermark_text,
     "Optional (e.g. DRAFT or {page}/{total})",
   );
+  watermarkInput.title =
+    "Long text wraps to fit at edge positions. Diagonal watermarks shrink to fit the page.";
   const watermarkPosSel = makeSelect(
     "Watermark position",
     [
@@ -806,6 +886,70 @@ function createStyleForm(
     "10",
   );
   watermarkOpacityInput.max = "100";
+  const marginTopInput = makeNumber(
+    "Top margin (mm, blank = 12.7)",
+    initial.margin_top_mm !== null && initial.margin_top_mm !== undefined ? String(initial.margin_top_mm) : "",
+    "12.7",
+    "0",
+  );
+  const marginBottomInput = makeNumber(
+    "Bottom margin (mm, blank = 12.7)",
+    initial.margin_bottom_mm !== null && initial.margin_bottom_mm !== undefined ? String(initial.margin_bottom_mm) : "",
+    "12.7",
+    "0",
+  );
+  const marginLeftInput = makeNumber(
+    "Left margin (mm, blank = 12.7)",
+    initial.margin_left_mm !== null && initial.margin_left_mm !== undefined ? String(initial.margin_left_mm) : "",
+    "12.7",
+    "0",
+  );
+  const marginRightInput = makeNumber(
+    "Right margin (mm, blank = 12.7)",
+    initial.margin_right_mm !== null && initial.margin_right_mm !== undefined ? String(initial.margin_right_mm) : "",
+    "12.7",
+    "0",
+  );
+  const wmMarginInput = makeNumber(
+    "Watermark margin from edge (mm, blank = 8.5)",
+    initial.watermark_margin_mm !== null && initial.watermark_margin_mm !== undefined
+      ? String(initial.watermark_margin_mm)
+      : "",
+    "8.5",
+    "0",
+  );
+  const pageNumbersCb = makeCheckbox("Add automatic page numbers", initial.page_numbers);
+  const pageNumberFormatInput = makeText(
+    "Page number format",
+    initial.page_number_format ?? "{page} / {total}",
+    "e.g. Page {page} of {total}",
+  );
+  const pageNumberPosSel = makeSelect(
+    "Page number position",
+    [
+      ["bottom_center", "Bottom center"],
+      ["bottom_left", "Bottom left"],
+      ["bottom_right", "Bottom right"],
+      ["top_left", "Top left"],
+      ["top_center", "Top center"],
+      ["top_right", "Top right"],
+    ],
+    initial.page_number_position ?? "bottom_center",
+  );
+  const pageNumberMarginInput = makeNumber(
+    "Page number margin from edge (mm, blank = 8.5)",
+    initial.page_number_margin_mm !== null && initial.page_number_margin_mm !== undefined
+      ? String(initial.page_number_margin_mm)
+      : "",
+    "8.5",
+    "0",
+  );
+  const pageNumberStartInput = makeNumber(
+    "Start page number at",
+    String(initial.page_number_start ?? 1),
+    "1",
+    "1",
+  );
 
   const updateLayoutVisibility = (): void => {
     layoutWrap.hidden = layoutSel.value !== "n_up" && layoutSel.value !== "booklet";
@@ -880,6 +1024,14 @@ function createStyleForm(
   container.addEventListener("input", onChange);
   container.addEventListener("change", onChange);
 
+  const parseOptionalFloat = (input: HTMLInputElement, min: number, max: number): number | null => {
+    const raw = input.value.trim();
+    if (raw === "") return null;
+    const value = Number.parseFloat(raw);
+    if (Number.isNaN(value)) return null;
+    return Math.min(max, Math.max(min, value));
+  };
+
   const read = (): PrintStyle => {
     const trayValue = traySelectEl.value;
     const copiesRaw = copiesInput.value.trim();
@@ -919,6 +1071,16 @@ function createStyleForm(
       watermark_text: watermarkInput.value,
       watermark_position: watermarkPosSel.value as WatermarkPosition,
       watermark_opacity,
+      margin_top_mm: parseOptionalFloat(marginTopInput, 0, 100),
+      margin_bottom_mm: parseOptionalFloat(marginBottomInput, 0, 100),
+      margin_left_mm: parseOptionalFloat(marginLeftInput, 0, 100),
+      margin_right_mm: parseOptionalFloat(marginRightInput, 0, 100),
+      watermark_margin_mm: parseOptionalFloat(wmMarginInput, 0, 100),
+      page_numbers: pageNumbersCb.checked,
+      page_number_format: pageNumberFormatInput.value.trim() || "{page} / {total}",
+      page_number_position: pageNumberPosSel.value as WatermarkPosition,
+      page_number_margin_mm: parseOptionalFloat(pageNumberMarginInput, 0, 100),
+      page_number_start: Math.max(1, Number.parseInt(pageNumberStartInput.value, 10) || 1),
     };
   };
 
@@ -1009,6 +1171,12 @@ function populateSettingsModal(): void {
   setDelay.value = String(modalSettings.timing.post_job_delay_secs);
   setPoll.value = String(modalSettings.timing.poll_interval_ms);
   setTimeoutInput.value = String(modalSettings.timing.job_timeout_secs);
+  const pageRule = modalSettings.timing.delay_every_pages;
+  setPagesEvery.value = pageRule ? String(pageRule.every) : "";
+  setPagesDelay.value = pageRule ? String(pageRule.delay_secs) : "";
+  const copyRule = modalSettings.timing.delay_every_copies;
+  setCopiesEvery.value = copyRule ? String(copyRule.every) : "";
+  setCopiesDelay.value = copyRule ? String(copyRule.delay_secs) : "";
   setContinue.checked = modalSettings.timing.continue_on_error;
   setRecursive.checked = modalSettings.recursive_folders;
   setReport.checked = modalSettings.report_page;
@@ -1027,6 +1195,15 @@ function gatherModalSettings(): AppSettings {
   gathered.timing.poll_interval_ms = Math.max(100, Number.parseInt(setPoll.value, 10) || 1000);
   gathered.timing.job_timeout_secs = Math.max(30, Number.parseInt(setTimeoutInput.value, 10) || 600);
   gathered.timing.continue_on_error = setContinue.checked;
+  const readInterval = (everyInput: HTMLInputElement, delayInput: HTMLInputElement): DelayInterval | null => {
+    const ev = Number.parseInt(everyInput.value, 10);
+    const dl = Number.parseInt(delayInput.value, 10);
+    if (everyInput.value.trim() === "" || delayInput.value.trim() === "") return null;
+    if (Number.isNaN(ev) || Number.isNaN(dl) || ev < 1 || dl < 0) return null;
+    return { every: ev, delay_secs: dl };
+  };
+  gathered.timing.delay_every_pages = readInterval(setPagesEvery, setPagesDelay);
+  gathered.timing.delay_every_copies = readInterval(setCopiesEvery, setCopiesDelay);
   gathered.recursive_folders = setRecursive.checked;
   gathered.report_page = setReport.checked;
   gathered.remove_printed_items = setRemovePrinted.checked;
@@ -1050,6 +1227,13 @@ async function openSettings(): Promise<void> {
   populateSettingsModal();
   settingsModal.hidden = false;
   void refreshCapabilities();
+  void invoke<string>("get_profiles_location")
+    .then((path) => {
+      profilesLocationNote.textContent = `Profiles are saved automatically to: ${path}`;
+    })
+    .catch(() => {
+      profilesLocationNote.textContent = "Profiles are saved automatically to the app config folder.";
+    });
 }
 
 // --- Style editor (per-file / bulk) --------------------------------------------
@@ -1145,10 +1329,13 @@ function refreshSelectionUI(): void {
   bulkBar.hidden = count === 0;
   bulkText.textContent = `${count} selected`;
   const bulkEditable = count > 0 && (!running || (paused && hasSelectedQueued));
+  const statusEditable = count > 0 && (!running || paused);
   bulkStyleBtn.disabled = !bulkEditable;
   bulkMoveUpBtn.disabled = !bulkEditable;
   bulkMoveDownBtn.disabled = !bulkEditable;
   bulkRemoveBtn.disabled = !bulkEditable;
+  bulkStatusBtn.disabled = !statusEditable;
+  bulkStatusSelect.disabled = !statusEditable;
   bulkClearBtn.disabled = count === 0;
   for (const row of Array.from(queueBody.querySelectorAll<HTMLTableRowElement>("tr[data-job-id]"))) {
     const id = row.dataset.jobId ?? "";
@@ -1199,6 +1386,7 @@ function renderQueue(state: ProgressEvent): void {
 
   state.jobs.forEach((job, index) => {
     const canEditStyle = !running || (paused && job.status === "queued");
+    const canSelect = !running || paused;
     const row = document.createElement("tr");
     row.dataset.jobId = job.id;
     row.addEventListener("click", (evt) => {
@@ -1212,7 +1400,7 @@ function renderQueue(state: ProgressEvent): void {
     box.type = "checkbox";
     box.className = "row-select";
     box.checked = selectedIds.has(job.id);
-    box.disabled = !canEditStyle;
+    box.disabled = !canSelect;
     box.setAttribute("aria-label", `Select ${job.file_name}`);
     box.addEventListener("change", () => {
       if (box.checked) selectedIds.add(job.id);
@@ -1367,6 +1555,14 @@ async function moveSelected(direction: "up" | "down"): Promise<void> {
 }
 
 async function removeJob(id: string): Promise<void> {
+  const job = snapshot?.jobs.find((j) => j.id === id);
+  const ok = await confirmAction(
+    "Remove file?",
+    `Remove "${job?.file_name ?? "this file"}" from the queue?`,
+    "Remove",
+    true,
+  );
+  if (!ok) return;
   try {
     delayOverrides.delete(id);
     styleOverrides.delete(id);
@@ -1380,6 +1576,13 @@ async function removeJob(id: string): Promise<void> {
 async function removeSelected(): Promise<void> {
   const ids = Array.from(selectedIds);
   if (ids.length === 0) return;
+  const ok = await confirmAction(
+    "Remove selected files?",
+    `Remove ${ids.length} selected file(s) from the queue?`,
+    "Remove selected",
+    true,
+  );
+  if (!ok) return;
   try {
     for (const id of ids) {
       delayOverrides.delete(id);
@@ -1394,12 +1597,44 @@ async function removeSelected(): Promise<void> {
 }
 
 async function clearQueue(): Promise<void> {
+  const count = snapshot?.jobs.length ?? 0;
+  const ok = await confirmAction(
+    "Clear the queue?",
+    `Remove all ${count} file(s) from the queue?`,
+    "Clear queue",
+    true,
+  );
+  if (!ok) return;
   try {
     delayOverrides.clear();
     styleOverrides.clear();
     selectedIds.clear();
     anchorId = null;
     render(await invoke<ProgressEvent>("clear_jobs"));
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+async function setSelectedStatus(): Promise<void> {
+  const ids = Array.from(selectedIds);
+  if (ids.length === 0) return;
+  const status = bulkStatusSelect.value as JobStatus;
+  const selectedJobs = snapshot?.jobs.filter((j) => ids.includes(j.id)) ?? [];
+  const hasCompleted = selectedJobs.some((j) => j.status === "completed");
+  if (hasCompleted && status !== "completed") {
+    const ok = await confirmAction(
+      "Change status of completed files?",
+      `${selectedJobs.filter((j) => j.status === "completed").length} selected file(s) are marked Completed. Change them to "${STATUS_LABELS[status]}"?`,
+      "Change status",
+      true,
+    );
+    if (!ok) return;
+  }
+  try {
+    const next = await invoke<ProgressEvent>("set_jobs_status", { ids, status });
+    render(next);
+    showNotice(`Status changed to "${STATUS_LABELS[status]}" for ${ids.length} file(s).`);
   } catch (err) {
     showNotice(errorMessage(err));
   }
@@ -1593,6 +1828,8 @@ async function startBatch(): Promise<void> {
           poll_interval_ms: settings.timing.poll_interval_ms,
           job_timeout_secs: settings.timing.job_timeout_secs,
           continue_on_error: continueCheckbox.checked,
+          delay_every_pages: settings.timing.delay_every_pages,
+          delay_every_copies: settings.timing.delay_every_copies,
         },
         page_size: localePageSize(),
         default_style: {
@@ -1762,7 +1999,17 @@ function renderProfilesBar(): void {
   if (!profilesOverview) return;
   profileTabs.replaceChildren();
   const activeId = profilesOverview.active_profile_id;
-  for (const prof of profilesOverview.profiles) {
+  const query = profileSearch.value.trim().toLowerCase();
+  const visible = query
+    ? profilesOverview.profiles.filter((p) => p.name.toLowerCase().includes(query))
+    : profilesOverview.profiles;
+  if (visible.length === 0) {
+    const none = document.createElement("span");
+    none.className = "muted-note";
+    none.textContent = `No profiles match "${profileSearch.value.trim()}"`;
+    profileTabs.appendChild(none);
+  }
+  for (const prof of visible) {
     const tab = document.createElement("button");
     tab.type = "button";
     tab.className = prof.id === activeId ? "profile-tab active" : "profile-tab";
@@ -1811,6 +2058,38 @@ function renderProfilesBar(): void {
   const activeProf = activeProfileSummary();
   deleteProfileBtn.disabled =
     profilesOverview.profiles.length <= 1 || activeProf?.phase === "running";
+}
+
+function fillProfileSelect(
+  select: HTMLSelectElement,
+  includeEmpty: boolean,
+  selectedId: string | null,
+): void {
+  select.replaceChildren();
+  if (includeEmpty) {
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = "None (app defaults)";
+    select.appendChild(none);
+  }
+  for (const prof of profilesOverview?.profiles ?? []) {
+    const option = document.createElement("option");
+    option.value = prof.id;
+    option.textContent = prof.name;
+    select.appendChild(option);
+  }
+  if (selectedId && Array.from(select.options).some((o) => o.value === selectedId)) {
+    select.value = selectedId;
+  }
+}
+
+function openCopySettingsModal(): void {
+  if (!profilesOverview) return;
+  const activeId = profilesOverview.active_profile_id;
+  fillProfileSelect(copySourceSelect, false, activeId);
+  const other = profilesOverview.profiles.find((p) => p.id !== activeId);
+  fillProfileSelect(copyTargetSelect, false, other?.id ?? activeId);
+  copySettingsModal.hidden = false;
 }
 
 function renderProfilesModal(): void {
@@ -1876,6 +2155,160 @@ function renderProfilesModal(): void {
   });
 }
 
+// --- Resizable / auto-fit queue columns --------------------------------------
+const COL_WIDTH_KEY = "kofiprint.queueColWidths.v1";
+
+function initColumnResizing(): void {
+  const table = document.querySelector<HTMLTableElement>("section.queue-wrap table.queue");
+  if (!table) return;
+  const headers = Array.from(table.querySelectorAll<HTMLTableCellElement>("thead th"));
+  if (headers.length === 0) return;
+
+  const saveWidths = (widths: Array<number | null>): void => {
+    try {
+      localStorage.setItem(COL_WIDTH_KEY, JSON.stringify(widths));
+    } catch {
+      // storage may be disabled; resizing still works for this session
+    }
+  };
+
+  const applyWidths = (widths: Array<number | null>): void => {
+    let total = 0;
+    let allSet = true;
+    headers.forEach((th, i) => {
+      const w = widths[i];
+      if (typeof w === "number" && w > 20) {
+        th.style.width = `${w}px`;
+        th.style.minWidth = `${w}px`;
+        th.style.maxWidth = `${w}px`;
+        total += w;
+      } else {
+        th.style.width = "";
+        th.style.minWidth = "";
+        th.style.maxWidth = "";
+        allSet = false;
+      }
+    });
+    if (allSet && total > 0) {
+      table.classList.add("cols-fixed");
+      table.style.width = `${total}px`;
+      table.style.minWidth = `${total}px`;
+    } else {
+      table.classList.remove("cols-fixed");
+      table.style.width = "";
+      table.style.minWidth = "";
+    }
+  };
+
+  const currentWidths = (): number[] =>
+    headers.map((th) => Math.round(th.getBoundingClientRect().width));
+
+  const measureCanvas = document.createElement("canvas");
+  const measureCtx = measureCanvas.getContext("2d");
+  const measureTextWidth = (text: string, font: string): number => {
+    const ctx = measureCtx;
+    if (!ctx) return text.length * 7;
+    ctx.font = font;
+    return ctx.measureText(text).width;
+  };
+
+  const autoFitColumn = (idx: number): void => {
+    const th = headers[idx];
+    if (!th) return;
+    const thStyle = window.getComputedStyle(th);
+    const thFont = `${thStyle.fontWeight} ${thStyle.fontSize} ${thStyle.fontFamily}`;
+    const headerLabel = (th.textContent ?? "").replace(/[▲▼]/g, "").trim();
+    let maxWidth = Math.max(48, measureTextWidth(headerLabel, thFont) + 40);
+    for (const row of Array.from(queueBody.rows)) {
+      const cell = row.cells[idx];
+      if (!cell) continue;
+      const cs = window.getComputedStyle(cell);
+      const font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const buttons = cell.querySelectorAll("button");
+      if (buttons.length > 0) {
+        let needed = 0;
+        buttons.forEach((btn) => {
+          needed += measureTextWidth(btn.textContent ?? "", font) + 24;
+        });
+        needed += cell.querySelectorAll("input, select").length * 96;
+        maxWidth = Math.max(maxWidth, needed + 22);
+      } else if (cell.querySelectorAll("input, select").length > 0) {
+        maxWidth = Math.max(maxWidth, 130);
+      } else {
+        const text = (cell.textContent ?? "").trim();
+        for (const line of text.split(/\n+/)) {
+          if (line) maxWidth = Math.max(maxWidth, measureTextWidth(line, font) + 24);
+        }
+      }
+    }
+    maxWidth = Math.min(720, Math.max(48, Math.ceil(maxWidth)));
+    const widths: Array<number | null> = currentWidths();
+    widths[idx] = maxWidth;
+    applyWidths(widths);
+    saveWidths(currentWidths());
+  };
+
+  headers.forEach((th, idx) => {
+    const resizer = document.createElement("span");
+    resizer.className = "col-resizer";
+    resizer.title = "Drag to resize column — double-click to fit content";
+    resizer.addEventListener("click", (evt) => {
+      evt.stopPropagation();
+    });
+    resizer.addEventListener("dblclick", (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      autoFitColumn(idx);
+    });
+    resizer.addEventListener("pointerdown", (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      const startX = evt.clientX;
+      const startWidths = currentWidths();
+      resizer.classList.add("dragging");
+      document.body.style.userSelect = "none";
+      const onMove = (moveEvt: PointerEvent): void => {
+        const delta = moveEvt.clientX - startX;
+        const next: Array<number | null> = startWidths.map((w, i) =>
+          i === idx ? Math.max(36, w + delta) : w,
+        );
+        applyWidths(next);
+      };
+      const onUp = (): void => {
+        resizer.classList.remove("dragging");
+        document.body.style.userSelect = "";
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        saveWidths(currentWidths());
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+    th.appendChild(resizer);
+    // Clicking the header (not the sort button or the resize handle) fits the column.
+    th.addEventListener("click", (evt) => {
+      const target = evt.target as HTMLElement | null;
+      if (target?.closest(".col-resizer, .sort-header, button")) return;
+      autoFitColumn(idx);
+    });
+  });
+
+  try {
+    const raw = localStorage.getItem(COL_WIDTH_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const widths: Array<number | null> = parsed.map((v) =>
+          typeof v === "number" && Number.isFinite(v) ? v : null,
+        );
+        if (widths.length === headers.length) applyWidths(widths);
+      }
+    }
+  } catch {
+    // ignore corrupt saved widths
+  }
+}
+
 async function init(): Promise<void> {
   try {
     settings = await invoke<AppSettings>("get_settings");
@@ -1935,19 +2368,27 @@ async function init(): Promise<void> {
     void sendControl(snapshot?.is_paused ? "resume_batch" : "pause_batch");
   });
   skipBtn.addEventListener("click", () => void sendControl("skip_cooldown"));
-  cancelBtn.addEventListener("click", () => void sendControl("cancel_batch"));
-  resetBtn.addEventListener("click", () => {
-    confirmModal.hidden = false;
-  });
-  confirmModalClose.addEventListener("click", () => {
-    confirmModal.hidden = true;
-  });
-  confirmCancelBtn.addEventListener("click", () => {
-    confirmModal.hidden = true;
-  });
-  confirmOkBtn.addEventListener("click", () => {
-    confirmModal.hidden = true;
+  cancelBtn.addEventListener("click", () => {
     void (async () => {
+      if (snapshot?.phase !== "running") return;
+      const ok = await confirmAction(
+        "Cancel the batch?",
+        "Stop printing new files and mark the remaining queued files as Cancelled?",
+        "Cancel batch",
+        true,
+      );
+      if (ok) await sendControl("cancel_batch");
+    })();
+  });
+  resetBtn.addEventListener("click", () => {
+    void (async () => {
+      const ok = await confirmAction(
+        "Reset printing task?",
+        "This will reset all files in the queue (including already printed files) back to Queued.",
+        "Reset all to Queued",
+        true,
+      );
+      if (!ok) return;
       try {
         render(await invoke<ProgressEvent>("reset_batch"));
         showNotice("All files in the queue have been reset to Queued.");
@@ -1956,6 +2397,9 @@ async function init(): Promise<void> {
       }
     })();
   });
+  confirmModalClose.addEventListener("click", () => answerConfirm(false));
+  confirmCancelBtn.addEventListener("click", () => answerConfirm(false));
+  confirmOkBtn.addEventListener("click", () => answerConfirm(true));
   exportReportBtn.addEventListener("click", () => void exportReport());
 
   for (const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".sort-btn, .sort-header"))) {
@@ -1983,6 +2427,64 @@ async function init(): Promise<void> {
     selectedIds.clear();
     anchorId = null;
     refreshSelectionUI();
+  });
+  bulkStatusBtn.addEventListener("click", () => void setSelectedStatus());
+  profileSearch.addEventListener("input", () => renderProfilesBar());
+  copySettingsBtn.addEventListener("click", () => openCopySettingsModal());
+  copySettingsClose.addEventListener("click", () => {
+    copySettingsModal.hidden = true;
+  });
+  copySettingsCancel.addEventListener("click", () => {
+    copySettingsModal.hidden = true;
+  });
+  copySettingsApply.addEventListener("click", () => {
+    void (async () => {
+      try {
+        profilesOverview = await invoke<ProfilesOverview>("apply_profile_settings", {
+          sourceProfileId: copySourceSelect.value,
+          targetProfileId: copyTargetSelect.value,
+        });
+        copySettingsModal.hidden = true;
+        const activeProf = activeProfileSummary();
+        if (activeProf) applyProfileSummaryToSettings(activeProf);
+        renderProfilesBar();
+        showNotice("Profile settings copied.");
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
+  });
+  addFilesNewProfileBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        const selected = await open({
+          multiple: true,
+          directory: false,
+          filters: [{ name: "Printable documents", extensions: ["pdf", "docx", "png", "jpg", "jpeg"] }],
+        });
+        if (selected === null) return;
+        const paths = Array.isArray(selected)
+          ? selected.filter((p): p is string => typeof p === "string")
+          : [selected as string];
+        if (paths.length === 0) return;
+        profilesOverview = await invoke<ProfilesOverview>("create_profile_with_files", {
+          name: null,
+          paths,
+          recursive: recursiveCheckbox.checked,
+        });
+        selectedIds.clear();
+        anchorId = null;
+        delayOverrides.clear();
+        styleOverrides.clear();
+        const nextProf = activeProfileSummary();
+        if (nextProf) applyProfileSummaryToSettings(nextProf);
+        render(await invoke<ProgressEvent>("get_snapshot"));
+        renderProfilesBar();
+        showNotice(`Opened ${paths.length} file(s) in a new profile.`);
+      } catch (err) {
+        showNotice(errorMessage(err));
+      }
+    })();
   });
 
   styleModalClose.addEventListener("click", closeStyleEditor);
@@ -2085,7 +2587,48 @@ async function init(): Promise<void> {
       void pasteFromClipboard();
       return;
     }
-    if (evt.key === "Delete" && !typing && selectedIds.size > 0 && snapshot?.phase !== "running") {
+    const queueEditable = !snapshot || snapshot.phase !== "running" || snapshot.is_paused;
+    if ((evt.ctrlKey || evt.metaKey) && key === "a" && !typing && snapshot) {
+      evt.preventDefault();
+      selectedIds.clear();
+      for (const job of snapshot.jobs) selectedIds.add(job.id);
+      refreshSelectionUI();
+      return;
+    }
+    if (
+      (evt.ctrlKey || evt.metaKey) &&
+      (evt.key === "ArrowDown" || evt.key === "ArrowUp") &&
+      !typing &&
+      snapshot &&
+      snapshot.jobs.length > 0
+    ) {
+      evt.preventDefault();
+      const jobs = snapshot.jobs;
+      const cur = anchorId !== null ? jobs.findIndex((j) => j.id === anchorId) : -1;
+      let next: number;
+      if (evt.key === "ArrowDown") {
+        next = cur < 0 ? 0 : Math.min(jobs.length - 1, cur + 1);
+      } else {
+        next = cur < 0 ? jobs.length - 1 : Math.max(0, cur - 1);
+      }
+      if (evt.shiftKey && anchorId !== null) {
+        const anchorIdx = jobs.findIndex((j) => j.id === anchorId);
+        const [lo, hi] = anchorIdx < next ? [anchorIdx, next] : [next, anchorIdx];
+        selectedIds.clear();
+        for (let i = lo; i <= hi; i++) selectedIds.add(jobs[i].id);
+      } else {
+        selectedIds.clear();
+        selectedIds.add(jobs[next].id);
+        anchorId = jobs[next].id;
+      }
+      refreshSelectionUI();
+      queueBody
+        .querySelector<HTMLTableRowElement>(`tr[data-job-id="${jobs[next].id}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+      return;
+    }
+    if (evt.key === "Delete" && !typing && selectedIds.size > 0 && queueEditable) {
+      evt.preventDefault();
       void removeSelected();
     }
   });
@@ -2103,7 +2646,9 @@ async function init(): Promise<void> {
     profileNameMode = "create";
     profileNameModalTitle.textContent = "New Profile";
     profileNameInput.value = "";
-    profileDupWrap.hidden = false;
+    fillProfileSelect(profileCopySource, true, profilesOverview?.active_profile_id ?? null);
+    const copyField = profileCopySource.closest(".field") as HTMLElement | null;
+    if (copyField) copyField.hidden = false;
     profileNameSave.textContent = "Create";
     profileNameModal.hidden = false;
     profileNameInput.focus();
@@ -2114,7 +2659,8 @@ async function init(): Promise<void> {
     profileNameMode = "rename";
     profileNameModalTitle.textContent = "Rename Profile";
     profileNameInput.value = prof.name;
-    profileDupWrap.hidden = true;
+    const copyField = profileCopySource.closest(".field") as HTMLElement | null;
+    if (copyField) copyField.hidden = true;
     profileNameSave.textContent = "Rename";
     profileNameModal.hidden = false;
     profileNameInput.focus();
@@ -2137,7 +2683,8 @@ async function init(): Promise<void> {
         if (profileNameMode === "create") {
           profilesOverview = await invoke<ProfilesOverview>("create_profile", {
             name,
-            duplicateFromActive: profileDupCheckbox.checked,
+            duplicateFromActive: false,
+            sourceProfileId: profileCopySource.value || null,
           });
           selectedIds.clear();
           anchorId = null;
@@ -2165,6 +2712,13 @@ async function init(): Promise<void> {
     const prof = activeProfileSummary();
     if (!prof) return;
     void (async () => {
+      const ok = await confirmAction(
+        "Delete profile?",
+        `Delete profile "${prof.name}" and all files in its queue? This cannot be undone.`,
+        "Delete profile",
+        true,
+      );
+      if (!ok) return;
       try {
         profilesOverview = await invoke<ProfilesOverview>("delete_profile", { profileId: prof.id });
         const nextProf = activeProfileSummary();
@@ -2254,6 +2808,7 @@ async function init(): Promise<void> {
     })();
   });
 
+  initColumnResizing();
   void loadWarnings();
   void refreshPrinters();
   void invoke<string>("get_app_version")

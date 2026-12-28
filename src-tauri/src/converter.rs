@@ -78,6 +78,7 @@ fn needs_transform(style: &PrintStyle) -> bool {
         || style.extra_empty_even_page
         || style.cut_marks
         || !style.watermark_text.trim().is_empty()
+        || style.page_numbers
 }
 
 fn validate_pdf(path: &Path) -> AppResult<()> {
@@ -650,6 +651,49 @@ fn is_blank_page(src: &LopdfDocument, page_id: ObjectId) -> bool {
     bytes.iter().all(|b| b.is_ascii_whitespace())
 }
 
+/// Wrap text into lines of at most `max_chars` characters.
+/// Keeps explicit newlines. Splits words that are longer than a full line.
+fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut out: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let mut w = word.to_string();
+            while w.chars().count() > max_chars {
+                if !line.is_empty() {
+                    out.push(std::mem::take(&mut line));
+                }
+                let split_at = w
+                    .char_indices()
+                    .nth(max_chars)
+                    .map(|(i, _)| i)
+                    .unwrap_or(w.len());
+                out.push(w[..split_at].to_string());
+                w = w[split_at..].to_string();
+            }
+            if w.is_empty() {
+                continue;
+            }
+            let w_len = w.chars().count();
+            if line.is_empty() {
+                line = w;
+            } else if line.chars().count() + 1 + w_len <= max_chars {
+                line.push(' ');
+                line.push_str(&w);
+            } else {
+                out.push(std::mem::take(&mut line));
+                line = w;
+            }
+        }
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 fn build_overlay_commands(
     pw: f32,
     ph: f32,
@@ -687,43 +731,117 @@ fn build_overlay_commands(
             .replace("{page}", &page_num.to_string())
             .replace("{total}", &total_pages.to_string())
             .replace("{filename}", filename);
-        let escaped = escape_pdf_text(&text);
         let opacity = (style.watermark_opacity.clamp(10, 100) as f32) / 100.0;
         // Map opacity to grayscale fill (0.0 = black, 0.9 = very light gray)
         let gray = (1.0 - opacity * 0.85).clamp(0.1, 0.92);
         let est_char_w = 0.52f32;
+        let margin = style.watermark_margin_mm.map(mb_to_pt).unwrap_or(24.0).max(0.0);
         match style.watermark_position {
             WatermarkPosition::Diagonal => {
-                let font_size = (pw.min(ph) / 10.0).clamp(24.0, 56.0);
-                let text_w = (text.chars().count() as f32) * font_size * est_char_w;
+                // Shrink the font so a long watermark stays on the page.
+                let base_font = (pw.min(ph) / 10.0).clamp(24.0, 56.0);
                 let angle = 0.65f32; // ~37 deg
                 let cos = angle.cos();
                 let sin = angle.sin();
+                let usable_w = ((pw - 2.0 * margin) / cos).max(20.0);
+                let usable_h = ((ph - 2.0 * margin) / sin).max(20.0);
+                let max_len = usable_w.min(usable_h);
+                let natural_len = (text.chars().count() as f32) * base_font * est_char_w;
+                let font_size = if natural_len > max_len {
+                    (base_font * max_len / natural_len).max(6.0)
+                } else {
+                    base_font
+                };
+                let text_w = ((text.chars().count() as f32) * font_size * est_char_w).min(max_len);
                 let cx = pw / 2.0 - (text_w / 2.0) * cos;
                 let cy = ph / 2.0 - (text_w / 2.0) * sin;
+                let escaped = escape_pdf_text(&text);
                 ops.push_str(&format!(
                     "q {gray:.2} g BT /Fwm {font_size:.1} Tf {cos:.4} {sin:.4} {nsin:.4} {cos:.4} {cx:.2} {cy:.2} Tm ({escaped}) Tj ET Q\n",
                     nsin = -sin
                 ));
             }
             pos => {
-                let font_size = 11.0f32;
-                let text_w = (text.chars().count() as f32) * font_size * est_char_w;
-                let margin = 24.0f32;
-                let x = match pos {
-                    WatermarkPosition::TopLeft | WatermarkPosition::BottomLeft => margin,
-                    WatermarkPosition::TopCenter | WatermarkPosition::BottomCenter => ((pw - text_w) / 2.0).max(margin),
-                    WatermarkPosition::TopRight | WatermarkPosition::BottomRight => (pw - margin - text_w).max(margin),
-                    WatermarkPosition::Diagonal => margin,
+                // Wrap long text into lines that fit between the page margins.
+                let avail_w = (pw - 2.0 * margin).max(20.0);
+                let avail_h = (ph - 2.0 * margin).max(20.0);
+                let mut font_size = 11.0f32;
+                let (lines, line_h) = loop {
+                    let max_chars = ((avail_w / (font_size * est_char_w)).floor() as usize).max(1);
+                    let lines = wrap_text_lines(&text, max_chars);
+                    let line_h = font_size * 1.25;
+                    let block_h = line_h * lines.len() as f32;
+                    if block_h <= avail_h || font_size <= 6.0 {
+                        break (lines, line_h);
+                    }
+                    font_size -= 0.5;
                 };
-                let y = match pos {
-                    WatermarkPosition::TopLeft | WatermarkPosition::TopCenter | WatermarkPosition::TopRight => ph - margin - font_size,
-                    _ => margin,
-                };
-                ops.push_str(&format!(
-                    "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td ({escaped}) Tj ET Q\n"
-                ));
+                let is_top = matches!(
+                    pos,
+                    WatermarkPosition::TopLeft
+                        | WatermarkPosition::TopCenter
+                        | WatermarkPosition::TopRight
+                );
+                for (i, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let line_w = (line.chars().count() as f32) * font_size * est_char_w;
+                    let x = match pos {
+                        WatermarkPosition::TopLeft | WatermarkPosition::BottomLeft => margin,
+                        WatermarkPosition::TopCenter | WatermarkPosition::BottomCenter => {
+                            ((pw - line_w) / 2.0).max(margin)
+                        }
+                        WatermarkPosition::TopRight | WatermarkPosition::BottomRight => {
+                            (pw - margin - line_w).max(margin)
+                        }
+                        WatermarkPosition::Diagonal => margin,
+                    };
+                    let y = if is_top {
+                        ph - margin - font_size - (i as f32) * line_h
+                    } else {
+                        // Stack lines upward from the bottom margin.
+                        margin + ((lines.len() - 1 - i) as f32) * line_h
+                    };
+                    let escaped = escape_pdf_text(line);
+                    ops.push_str(&format!(
+                        "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td ({escaped}) Tj ET Q\n"
+                    ));
+                }
             }
+        }
+    }
+
+    if style.page_numbers {
+        needs_font = true;
+        let logical = (page_num as u32).saturating_add(style.page_number_start.saturating_sub(1));
+        let text = style
+            .page_number_format
+            .replace("{page}", &logical.to_string())
+            .replace("{total}", &total_pages.to_string())
+            .replace("{filename}", filename);
+        if !text.trim().is_empty() {
+            let escaped = escape_pdf_text(&text);
+            let font_size = 10.0f32;
+            let est_char_w = 0.52f32;
+            let text_w = (text.chars().count() as f32) * font_size * est_char_w;
+            let margin = style.page_number_margin_mm.map(mb_to_pt).unwrap_or(24.0).max(0.0);
+            let gray = 0.15f32;
+            let (x, y) = match style.page_number_position {
+                WatermarkPosition::TopLeft => (margin, ph - margin - font_size),
+                WatermarkPosition::TopCenter | WatermarkPosition::Diagonal => {
+                    (((pw - text_w) / 2.0).max(margin), ph - margin - font_size)
+                }
+                WatermarkPosition::TopRight => {
+                    ((pw - margin - text_w).max(margin), ph - margin - font_size)
+                }
+                WatermarkPosition::BottomLeft => (margin, margin),
+                WatermarkPosition::BottomCenter => (((pw - text_w) / 2.0).max(margin), margin),
+                WatermarkPosition::BottomRight => ((pw - margin - text_w).max(margin), margin),
+            };
+            ops.push_str(&format!(
+                "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td ({escaped}) Tj ET Q\n"
+            ));
         }
     }
 
@@ -925,10 +1043,15 @@ fn transform_pdf(
                 }
             }
 
-            let margin = 36.0f32;
+            let margin_t = style.margin_top_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+            let margin_b = style.margin_bottom_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+            let margin_l = style.margin_left_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+            let margin_r = style.margin_right_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
             let gap = style.page_spacing_pt.unwrap_or(12.0).clamp(0.0, 72.0);
-            let slot_w = (sheet_w - 2.0 * margin - (cols as f32 - 1.0) * gap) / cols as f32;
-            let slot_h = (sheet_h - 2.0 * margin - (rows as f32 - 1.0) * gap) / rows as f32;
+            let usable_w = (sheet_w - margin_l - margin_r - (cols as f32 - 1.0) * gap).max(1.0);
+            let usable_h = (sheet_h - margin_t - margin_b - (rows as f32 - 1.0) * gap).max(1.0);
+            let slot_w = usable_w / cols as f32;
+            let slot_h = usable_h / rows as f32;
             let mut form_counter = 0u32;
             for slots in &sheets {
                 let mut xobjects = Dictionary::new();
@@ -947,8 +1070,8 @@ fn transform_pdf(
                     let scale = (slot_w / src_w).min(slot_h / src_h);
                     let placed_w = src_w * scale;
                     let placed_h = src_h * scale;
-                    let slot_x = margin + col * (slot_w + gap);
-                    let slot_top_y = sheet_h - margin - row * (slot_h + gap);
+                    let slot_x = margin_l + col * (slot_w + gap);
+                    let slot_top_y = sheet_h - margin_t - row * (slot_h + gap);
                     let frame_x = slot_x + (slot_w - placed_w) / 2.0;
                     let frame_y = slot_top_y - slot_h + (slot_h - placed_h) / 2.0;
                     let tx = frame_x - mb[0] * scale;
@@ -996,7 +1119,7 @@ fn transform_pdf(
         }
     }
 
-    if style.cut_marks || !style.watermark_text.trim().is_empty() {
+    if style.cut_marks || !style.watermark_text.trim().is_empty() || style.page_numbers {
         let total_content = content_page_ids.len();
         let filename = original_input
             .file_name()
