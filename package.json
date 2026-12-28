@@ -1,7 +1,7 @@
 {
   "name": "kofiprint-batch-print",
   "private": true,
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "KofiPrint - cross-platform batch print utility (Tauri frontend, no bundler framework)",
   "scripts": {
     "build": "esbuild ui/main.ts --bundle --format=iife --target=es2022 --outfile=ui/main.js"
