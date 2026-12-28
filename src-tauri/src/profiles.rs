@@ -8,9 +8,9 @@ use crate::models::{AppSettings, JobStatus, MultiPrinterMode, ProfileData, Profi
 pub fn profiles_path(app: &tauri::AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
-        .app_config_dir()
-        .map_err(|e| AppError::msg(format!("could not locate app config dir: {e}")))?;
-    Ok(dir.join("profiles.json"))
+        .app_data_dir()
+        .map_err(|e| AppError::msg(format!("could not locate app data dir: {e}")))?;
+    Ok(dir.join("profiles").join("profiles.json"))
 }
 
 pub fn default_profile_from_settings(settings: &AppSettings) -> ProfileData {

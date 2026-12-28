@@ -963,6 +963,16 @@ pub fn sort_jobs(
 ) -> Result<ProgressEvent, String> {
     validate_queue_editable(&state)?;
     let paused = state.is_running() && state.is_paused();
+    let default_copies = {
+        let active_id = state.active_id();
+        let guard = state.profiles.lock().expect("profiles mutex poisoned");
+        guard
+            .iter()
+            .find(|p| p.data.id == active_id)
+            .and_then(|p| p.data.default_style.copies)
+            .unwrap_or(1)
+            .max(1)
+    };
     let batch = state.active_batch();
     let snap = {
         let mut guard = batch.lock().expect("batch state mutex poisoned");
@@ -998,6 +1008,18 @@ pub fn sort_jobs(
                     .metadata
                     .file_size_bytes
                     .cmp(&b.metadata.file_size_bytes)
+                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                "copies" => a
+                    .print_style
+                    .copies
+                    .unwrap_or(default_copies)
+                    .max(1)
+                    .cmp(
+                        &b.print_style
+                            .copies
+                            .unwrap_or(default_copies)
+                            .max(1),
+                    )
                     .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
                 "status" => status_rank(a.status)
                     .cmp(&status_rank(b.status))

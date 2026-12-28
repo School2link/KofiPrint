@@ -359,6 +359,7 @@ version = "1.1.0"
 dependencies = [
  "anyhow",
  "clipboard-win",
+ "encoding_rs",
  "image",
  "kamadak-exif",
  "lopdf",

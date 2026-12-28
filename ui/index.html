@@ -111,6 +111,7 @@
           <button type="button" class="small sort-btn" data-sort="format">Format</button>
           <button type="button" class="small sort-btn" data-sort="pages">Pages</button>
           <button type="button" class="small sort-btn" data-sort="size">Size</button>
+          <button type="button" class="small sort-btn" data-sort="copies">Copies</button>
           <button type="button" class="small sort-btn" data-sort="status">Status</button>
         </div>
         <table class="queue">
@@ -120,6 +121,7 @@
               <th class="col-order">#</th>
               <th><button type="button" class="sort-header" data-sort="filename">Filename <span class="sort-ind"></span></button></th>
               <th class="col-format"><button type="button" class="sort-header" data-sort="format">Format / Pages <span class="sort-ind"></span></button></th>
+              <th class="col-copies"><button type="button" class="sort-header" data-sort="copies">Copies <span class="sort-ind"></span></button></th>
               <th class="col-style">Print style</th>
               <th class="col-delay">Delay override (s)</th>
               <th class="col-status"><button type="button" class="sort-header" data-sort="status">Status <span class="sort-ind"></span></button></th>
@@ -169,70 +171,92 @@
 
     <!-- App settings -->
     <div id="settingsModal" class="modal-backdrop" hidden>
-      <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="modal modal-wide modal-settings" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
         <div class="modal-head">
           <h2 id="settingsModalTitle">Settings — defaults are saved on this device</h2>
           <button id="settingsClose" type="button" class="small" aria-label="Close">✕</button>
         </div>
 
-        <h3>Timing</h3>
-        <p class="muted-note">Interval delays add a cooldown after each file for every complete block of N pages or N copies.</p>
-        <div class="form-grid">
-          <label class="field"><span>Post-job delay (s)</span><input id="setDelay" type="number" min="0" step="1" /></label>
-          <label class="field"><span>Spooler poll interval (ms)</span><input id="setPoll" type="number" min="100" step="100" /></label>
-          <label class="field"><span>Job timeout (s)</span><input id="setTimeout" type="number" min="30" step="30" /></label>
-          <label class="field"><span>Delay every N pages (pages / seconds)</span>
-            <span class="row-inline">
-              <input id="setPagesEvery" type="number" min="1" step="1" placeholder="e.g. 20" aria-label="Delay every N pages" />
-              <input id="setPagesDelay" type="number" min="0" step="1" placeholder="e.g. 60" aria-label="Seconds to wait per N pages" />
-            </span>
-          </label>
-          <label class="field"><span>Delay every N copies (copies / seconds)</span>
-            <span class="row-inline">
-              <input id="setCopiesEvery" type="number" min="1" step="1" placeholder="e.g. 10" aria-label="Delay every N copies" />
-              <input id="setCopiesDelay" type="number" min="0" step="1" placeholder="e.g. 40" aria-label="Seconds to wait per N copies" />
-            </span>
-          </label>
-          <label class="field checkbox inline"><input id="setContinue" type="checkbox" /><span>Continue on error</span></label>
-          <label class="field checkbox inline"><input id="setRecursive" type="checkbox" /><span>Include subfolders when adding folders</span></label>
-          <label class="field checkbox inline"><input id="setReport" type="checkbox" /><span>Print a report page at the end of a successful batch</span></label>
-          <label class="field checkbox inline"><input id="setRemovePrinted" type="checkbox" /><span>Remove printed files from the queue after batch</span></label>
-          <label class="field checkbox inline"><input id="setCheckUpdates" type="checkbox" /><span>Check for updates on startup</span></label>
-        </div>
-        <div class="row-inline">
-          <button id="checkUpdatesBtn" type="button" class="small">Check for updates now</button>
-          <span id="appVersionLabel" class="muted-note"></span>
-        </div>
+        <div class="settings-categories">
+          <details class="settings-card" open>
+            <summary><span class="settings-card-icon">⏱</span><span>Timing & pacing</span></summary>
+            <div class="settings-card-body">
+              <p class="muted-note">Interval delays add a cooldown after each file for every complete block of N pages or N copies.</p>
+              <div class="form-grid">
+                <label class="field"><span>Post-job delay (s)</span><input id="setDelay" type="number" min="0" step="1" /></label>
+                <label class="field"><span>Spooler poll interval (ms)</span><input id="setPoll" type="number" min="100" step="100" /></label>
+                <label class="field"><span>Job timeout (s)</span><input id="setTimeout" type="number" min="30" step="30" /></label>
+                <label class="field"><span>Delay every N pages (pages / seconds)</span>
+                  <span class="row-inline">
+                    <input id="setPagesEvery" type="number" min="1" step="1" placeholder="e.g. 20" aria-label="Delay every N pages" />
+                    <input id="setPagesDelay" type="number" min="0" step="1" placeholder="e.g. 60" aria-label="Seconds to wait per N pages" />
+                  </span>
+                </label>
+                <label class="field"><span>Delay every N copies (copies / seconds)</span>
+                  <span class="row-inline">
+                    <input id="setCopiesEvery" type="number" min="1" step="1" placeholder="e.g. 10" aria-label="Delay every N copies" />
+                    <input id="setCopiesDelay" type="number" min="0" step="1" placeholder="e.g. 40" aria-label="Seconds to wait per N copies" />
+                  </span>
+                </label>
+                <label class="field checkbox inline"><input id="setContinue" type="checkbox" /><span>Continue on error</span></label>
+                <label class="field checkbox inline"><input id="setRecursive" type="checkbox" /><span>Include subfolders when adding folders</span></label>
+                <label class="field checkbox inline"><input id="setReport" type="checkbox" /><span>Print a report page at the end of a successful batch</span></label>
+                <label class="field checkbox inline"><input id="setRemovePrinted" type="checkbox" /><span>Remove printed files from the queue after batch</span></label>
+              </div>
+            </div>
+          </details>
 
-        <h3>Default print style</h3>
-        <div id="settingsStyleContainer"></div>
-        <p class="muted-note" id="profilesLocationNote"></p>
+          <details class="settings-card" open>
+            <summary><span class="settings-card-icon">🖨</span><span>Default print style</span></summary>
+            <div class="settings-card-body">
+              <div id="settingsStyleContainer"></div>
+            </div>
+          </details>
 
-        <h3>After printing</h3>
-        <div class="form-grid">
-          <label class="field"><span>On success</span>
-            <select id="setPostSuccess">
-              <option value="none">Do nothing</option>
-              <option value="copy">Copy file to…</option>
-              <option value="move">Move file to…</option>
-              <option value="delete">Delete file</option>
-            </select>
-          </label>
-          <label class="field"><span>On failure</span>
-            <select id="setPostFailure">
-              <option value="none">Do nothing</option>
-              <option value="copy">Copy file to…</option>
-              <option value="move">Move file to…</option>
-              <option value="delete">Delete file</option>
-            </select>
-          </label>
-          <label class="field grow"><span>Target folder (copy/move)</span>
-            <span class="row-inline">
-              <input id="setPostTarget" type="text" placeholder="No folder chosen" />
-              <button id="setPostTargetBtn" type="button" class="small">Browse…</button>
-            </span>
-          </label>
-          <label class="field checkbox inline"><input id="setPostSuffix" type="checkbox" /><span>Rename copies/moves with “_printed” suffix</span></label>
+          <details class="settings-card" open>
+            <summary><span class="settings-card-icon">📁</span><span>After printing</span></summary>
+            <div class="settings-card-body">
+              <div class="form-grid">
+                <label class="field"><span>On success</span>
+                  <select id="setPostSuccess">
+                    <option value="none">Do nothing</option>
+                    <option value="copy">Copy file to…</option>
+                    <option value="move">Move file to…</option>
+                    <option value="delete">Delete file</option>
+                  </select>
+                </label>
+                <label class="field"><span>On failure</span>
+                  <select id="setPostFailure">
+                    <option value="none">Do nothing</option>
+                    <option value="copy">Copy file to…</option>
+                    <option value="move">Move file to…</option>
+                    <option value="delete">Delete file</option>
+                  </select>
+                </label>
+                <label class="field grow"><span>Target folder (copy/move)</span>
+                  <span class="row-inline">
+                    <input id="setPostTarget" type="text" placeholder="No folder chosen" />
+                    <button id="setPostTargetBtn" type="button" class="small">Browse…</button>
+                  </span>
+                </label>
+                <label class="field checkbox inline"><input id="setPostSuffix" type="checkbox" /><span>Rename copies/moves with “_printed” suffix</span></label>
+              </div>
+            </div>
+          </details>
+
+          <details class="settings-card" open>
+            <summary><span class="settings-card-icon">⚙</span><span>Profiles & updates</span></summary>
+            <div class="settings-card-body">
+              <p class="muted-note" id="profilesLocationNote"></p>
+              <div class="form-grid">
+                <label class="field checkbox inline"><input id="setCheckUpdates" type="checkbox" /><span>Check for updates on startup</span></label>
+              </div>
+              <div class="row-inline">
+                <button id="checkUpdatesBtn" type="button" class="small">Check for updates now</button>
+                <span id="appVersionLabel" class="muted-note"></span>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div class="modal-actions spread">

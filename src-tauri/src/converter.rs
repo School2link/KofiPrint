@@ -335,17 +335,31 @@ fn append_page(doc: &mut LopdfDocument, pages_id: ObjectId, page_id: ObjectId, c
     }
 }
 
-fn escape_pdf_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            _ => out.push(c),
-        }
+fn pdf_text_hex(text: &str) -> String {
+    let (encoded, _, _) = encoding_rs::WINDOWS_1252.encode(text);
+    let mut out = String::with_capacity(encoded.len() * 2 + 2);
+    out.push('<');
+    for byte in encoded.iter() {
+        out.push_str(&format!("{byte:02X}"));
     }
+    out.push('>');
     out
+}
+
+fn parse_hex_color(value: &str) -> (f32, f32, f32) {
+    let bytes = value.trim().trim_start_matches('#').as_bytes();
+    if bytes.len() != 6 {
+        return (0.0, 0.0, 0.0);
+    }
+    let parse = |offset: usize| {
+        u8::from_str_radix(
+            std::str::from_utf8(&bytes[offset..offset + 2]).unwrap_or("00"),
+            16,
+        )
+        .unwrap_or(0) as f32
+            / 255.0
+    };
+    (parse(0), parse(2), parse(4))
 }
 
 /// Add a text page (cover/report style) to a document being built.
@@ -361,6 +375,7 @@ fn make_text_page(
     font.set("Type", "Font");
     font.set("Subtype", "Type1");
     font.set("BaseFont", "Helvetica");
+    font.set("Encoding", "WinAnsiEncoding");
     let font_id = doc.add_object(font);
     let mut font_map = Dictionary::new();
     font_map.set("F1", font_id);
@@ -375,10 +390,10 @@ fn make_text_page(
         let mut first = true;
         for line in lines {
             if first {
-                content.push_str(&format!("({}) Tj", escape_pdf_text(line)));
+                content.push_str(&format!("{} Tj", pdf_text_hex(line)));
                 first = false;
             } else {
-                content.push_str(&format!(" 0 -28 Td ({}) Tj", escape_pdf_text(line)));
+                content.push_str(&format!(" 0 -28 Td {} Tj", pdf_text_hex(line)));
             }
         }
         content.push_str(" ET");
@@ -701,6 +716,7 @@ fn build_overlay_commands(
     total_pages: usize,
     filename: &str,
     style: &PrintStyle,
+    page_number_slots: Option<&[(f32, f32, f32, f32, u32, u32)]>,
 ) -> (String, bool) {
     let mut ops = String::new();
     let mut needs_font = false;
@@ -732,8 +748,10 @@ fn build_overlay_commands(
             .replace("{total}", &total_pages.to_string())
             .replace("{filename}", filename);
         let opacity = (style.watermark_opacity.clamp(10, 100) as f32) / 100.0;
-        // Map opacity to grayscale fill (0.0 = black, 0.9 = very light gray)
-        let gray = (1.0 - opacity * 0.85).clamp(0.1, 0.92);
+        let (red, green, blue) = parse_hex_color(&style.watermark_color);
+        let fill_red = (1.0 - opacity * (1.0 - red)).clamp(0.1, 1.0);
+        let fill_green = (1.0 - opacity * (1.0 - green)).clamp(0.1, 1.0);
+        let fill_blue = (1.0 - opacity * (1.0 - blue)).clamp(0.1, 1.0);
         let est_char_w = 0.52f32;
         let margin = style.watermark_margin_mm.map(mb_to_pt).unwrap_or(24.0).max(0.0);
         match style.watermark_position {
@@ -755,9 +773,9 @@ fn build_overlay_commands(
                 let text_w = ((text.chars().count() as f32) * font_size * est_char_w).min(max_len);
                 let cx = pw / 2.0 - (text_w / 2.0) * cos;
                 let cy = ph / 2.0 - (text_w / 2.0) * sin;
-                let escaped = escape_pdf_text(&text);
+                let encoded = pdf_text_hex(&text);
                 ops.push_str(&format!(
-                    "q {gray:.2} g BT /Fwm {font_size:.1} Tf {cos:.4} {sin:.4} {nsin:.4} {cos:.4} {cx:.2} {cy:.2} Tm ({escaped}) Tj ET Q\n",
+                    "q {fill_red:.2} {fill_green:.2} {fill_blue:.2} rg BT /Fwm {font_size:.1} Tf {cos:.4} {sin:.4} {nsin:.4} {cos:.4} {cx:.2} {cy:.2} Tm {encoded} Tj ET Q\n",
                     nsin = -sin
                 ));
             }
@@ -803,9 +821,9 @@ fn build_overlay_commands(
                         // Stack lines upward from the bottom margin.
                         margin + ((lines.len() - 1 - i) as f32) * line_h
                     };
-                    let escaped = escape_pdf_text(line);
+                    let encoded = pdf_text_hex(line);
                     ops.push_str(&format!(
-                        "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td ({escaped}) Tj ET Q\n"
+                        "q {fill_red:.2} {fill_green:.2} {fill_blue:.2} rg BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td {encoded} Tj ET Q\n"
                     ));
                 }
             }
@@ -814,33 +832,72 @@ fn build_overlay_commands(
 
     if style.page_numbers {
         needs_font = true;
-        let logical = (page_num as u32).saturating_add(style.page_number_start.saturating_sub(1));
-        let text = style
-            .page_number_format
-            .replace("{page}", &logical.to_string())
-            .replace("{total}", &total_pages.to_string())
-            .replace("{filename}", filename);
-        if !text.trim().is_empty() {
-            let escaped = escape_pdf_text(&text);
+        let number_entries: Vec<(u32, u32, Option<(f32, f32, f32, f32)>)> =
+            if let Some(slots) = page_number_slots {
+                slots
+                    .iter()
+                    .map(|(x, y, w, h, page, total)| {
+                        (*page, *total, Some((*x, *y, *w, *h)))
+                    })
+                    .collect()
+            } else {
+                vec![(page_num as u32, total_pages as u32, None)]
+            };
+
+        for (page, total, bounds) in number_entries {
+            let logical = page.saturating_add(style.page_number_start.saturating_sub(1));
+            let text = style
+                .page_number_format
+                .replace("{page}", &logical.to_string())
+                .replace("{total}", &total.to_string())
+                .replace("{filename}", filename);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let encoded = pdf_text_hex(&text);
             let font_size = 10.0f32;
             let est_char_w = 0.52f32;
             let text_w = (text.chars().count() as f32) * font_size * est_char_w;
             let margin = style.page_number_margin_mm.map(mb_to_pt).unwrap_or(24.0).max(0.0);
             let gray = 0.15f32;
+            let (bounds_x, bounds_y, bounds_w, bounds_h) =
+                bounds.unwrap_or((0.0, 0.0, pw, ph));
             let (x, y) = match style.page_number_position {
-                WatermarkPosition::TopLeft => (margin, ph - margin - font_size),
-                WatermarkPosition::TopCenter | WatermarkPosition::Diagonal => {
-                    (((pw - text_w) / 2.0).max(margin), ph - margin - font_size)
-                }
-                WatermarkPosition::TopRight => {
-                    ((pw - margin - text_w).max(margin), ph - margin - font_size)
-                }
-                WatermarkPosition::BottomLeft => (margin, margin),
-                WatermarkPosition::BottomCenter => (((pw - text_w) / 2.0).max(margin), margin),
-                WatermarkPosition::BottomRight => ((pw - margin - text_w).max(margin), margin),
+                WatermarkPosition::TopLeft => (
+                    (bounds_x + margin).min(bounds_x + bounds_w - margin),
+                    bounds_y + bounds_h - margin - font_size,
+                ),
+                WatermarkPosition::TopCenter | WatermarkPosition::Diagonal => (
+                    (bounds_x + (bounds_w - text_w) / 2.0)
+                        .max(bounds_x + margin)
+                        .min(bounds_x + bounds_w - margin - text_w),
+                    bounds_y + bounds_h - margin - font_size,
+                ),
+                WatermarkPosition::TopRight => (
+                    (bounds_x + bounds_w - margin - text_w)
+                        .max(bounds_x + margin)
+                        .min(bounds_x + bounds_w - margin),
+                    bounds_y + bounds_h - margin - font_size,
+                ),
+                WatermarkPosition::BottomLeft => (
+                    (bounds_x + margin).min(bounds_x + bounds_w - margin),
+                    bounds_y + margin,
+                ),
+                WatermarkPosition::BottomCenter => (
+                    (bounds_x + (bounds_w - text_w) / 2.0)
+                        .max(bounds_x + margin)
+                        .min(bounds_x + bounds_w - margin - text_w),
+                    bounds_y + margin,
+                ),
+                WatermarkPosition::BottomRight => (
+                    (bounds_x + bounds_w - margin - text_w)
+                        .max(bounds_x + margin)
+                        .min(bounds_x + bounds_w - margin),
+                    bounds_y + margin,
+                ),
             };
             ops.push_str(&format!(
-                "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td ({escaped}) Tj ET Q\n"
+                "q {gray:.2} g BT /Fwm {font_size:.1} Tf {x:.2} {y:.2} Td {encoded} Tj ET Q\n"
             ));
         }
     }
@@ -857,6 +914,7 @@ fn apply_overlay_to_page(doc: &mut LopdfDocument, page_id: ObjectId, overlay: &s
         font.set("Type", "Font");
         font.set("Subtype", "Type1");
         font.set("BaseFont", "Helvetica-Bold");
+        font.set("Encoding", "WinAnsiEncoding");
         Some(doc.add_object(font))
     } else {
         None
@@ -963,6 +1021,7 @@ fn transform_pdf(
     let (mut out_doc, out_pages_id) = new_lopdf_doc();
     let mut count = 0u32;
     let mut content_page_ids: Vec<ObjectId> = Vec::new();
+    let mut booklet_number_sheets: Vec<Vec<Option<u32>>> = Vec::new();
 
     // Cover page (merged once per document; perâ€‘copy covers are out of scope).
     if style.cover_page != CoverPageMode::None {
@@ -1014,8 +1073,14 @@ fn transform_pdf(
             if style.layout == LayoutMode::Booklet {
                 let mut padded: Vec<Option<ObjectId>> =
                     selected_ids.iter().map(|id| Some(*id)).collect();
+                let mut padded_numbers: Vec<Option<u32>> = selected_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| Some(i as u32 + 1))
+                    .collect();
                 while padded.len() % 4 != 0 {
                     padded.push(None);
+                    padded_numbers.push(None);
                 }
                 // Rightâ€‘binding reverses the sheet sequence.
                 let sheet_count = padded.len() / 4;
@@ -1024,12 +1089,32 @@ fn transform_pdf(
                     let front_right = padded[2 * s];
                     let back_left = padded[2 * s + 1];
                     let back_right = padded[padded.len() - 2 - 2 * s];
+                    let front_left_num = padded_numbers[padded_numbers.len() - 1 - 2 * s];
+                    let front_right_num = padded_numbers[2 * s];
+                    let back_left_num = padded_numbers[2 * s + 1];
+                    let back_right_num = padded_numbers[padded_numbers.len() - 2 - 2 * s];
                     let (fl, fr, bl, br) = match style.booklet_binding {
                         BookletBinding::Left => (front_left, front_right, back_left, back_right),
                         BookletBinding::Right => (front_right, front_left, back_right, back_left),
                     };
+                    let (fl_num, fr_num, bl_num, br_num) = match style.booklet_binding {
+                        BookletBinding::Left => (
+                            front_left_num,
+                            front_right_num,
+                            back_left_num,
+                            back_right_num,
+                        ),
+                        BookletBinding::Right => (
+                            front_right_num,
+                            front_left_num,
+                            back_right_num,
+                            back_left_num,
+                        ),
+                    };
                     sheets.push(vec![fl, fr]);
                     sheets.push(vec![bl, br]);
+                    booklet_number_sheets.push(vec![fl_num, fr_num]);
+                    booklet_number_sheets.push(vec![bl_num, br_num]);
                 }
             } else {
                 let per_sheet = (cols * rows) as usize;
@@ -1129,8 +1214,50 @@ fn transform_pdf(
             let (pw, ph) = page_box(&out_doc, pid)
                 .map(|b| (b[2] - b[0], b[3] - b[1]))
                 .unwrap_or_else(|| sheet_size_pt(style, page_size, first_box));
-            let (overlay, add_font) =
-                build_overlay_commands(pw, ph, i + 1, total_content, &filename, style);
+            let page_number_slots = if style.layout == LayoutMode::Booklet {
+                let (mut sheet_w, mut sheet_h) = sheet_size_pt(style, page_size, first_box);
+                if sheet_w < sheet_h {
+                    std::mem::swap(&mut sheet_w, &mut sheet_h);
+                }
+                let margin_t = style.margin_top_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+                let margin_b = style.margin_bottom_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+                let margin_l = style.margin_left_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+                let margin_r = style.margin_right_mm.map(mb_to_pt).unwrap_or(36.0).max(0.0);
+                let gap = style.page_spacing_pt.unwrap_or(12.0).clamp(0.0, 72.0);
+                let usable_w = (sheet_w - margin_l - margin_r - gap).max(1.0);
+                let slot_w = usable_w / 2.0;
+                let slot_h = (sheet_h - margin_t - margin_b).max(1.0);
+                let total_logical = selected_ids.len() as u32;
+                booklet_number_sheets
+                    .get(i)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter_map(|(slot_idx, number)| {
+                        number.map(|page| {
+                            let col = (slot_idx % 2) as f32;
+                            let slot_x = margin_l + col * (slot_w + gap);
+                            let slot_y = sheet_h - margin_t - slot_h;
+                            (slot_x, slot_y, slot_w, slot_h, page, total_logical)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            let (overlay, add_font) = build_overlay_commands(
+                pw,
+                ph,
+                i + 1,
+                total_content,
+                &filename,
+                style,
+                if style.layout == LayoutMode::Booklet {
+                    Some(&page_number_slots)
+                } else {
+                    None
+                },
+            );
             apply_overlay_to_page(&mut out_doc, pid, &overlay, add_font);
         }
     }
@@ -1809,6 +1936,13 @@ mod tests {
 
     fn pdf_page_count(path: &Path) -> usize {
         LopdfDocument::load(path).unwrap().get_pages().len()
+    }
+
+    #[test]
+    fn pdf_text_hex_uses_winansi_bytes() {
+        assert_eq!(pdf_text_hex("Aé"), "<41E9>");
+        assert_eq!(pdf_text_hex("..."), "<2E2E2E>");
+        assert_eq!(parse_hex_color("#ff0080"), (1.0, 0.0, 128.0 / 255.0));
     }
 
     #[test]

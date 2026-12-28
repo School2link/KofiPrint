@@ -221,6 +221,10 @@ fn default_watermark_opacity() -> u8 {
     35
 }
 
+fn default_watermark_color() -> String {
+    "#000000".to_string()
+}
+
 fn default_page_number_format() -> String {
     "{page} / {total}".to_string()
 }
@@ -288,6 +292,8 @@ pub struct PrintStyle {
     pub watermark_position: WatermarkPosition,
     #[serde(default = "default_watermark_opacity")]
     pub watermark_opacity: u8,
+    #[serde(default = "default_watermark_color")]
+    pub watermark_color: String,
     /// Custom page margins (mm) for N-Up / Booklet sheets. `None` = 12.7 mm.
     #[serde(default)]
     pub margin_top_mm: Option<f32>,
@@ -347,6 +353,7 @@ impl Default for PrintStyle {
             watermark_text: String::new(),
             watermark_position: WatermarkPosition::Diagonal,
             watermark_opacity: 35,
+            watermark_color: default_watermark_color(),
             margin_top_mm: None,
             margin_bottom_mm: None,
             margin_left_mm: None,
@@ -456,6 +463,11 @@ pub fn merge_print_style(overrides: &PrintStyle, defaults: &PrintStyle) -> Print
             overrides.watermark_opacity
         } else {
             defaults.watermark_opacity
+        },
+        watermark_color: if has_override_wm {
+            overrides.watermark_color.clone()
+        } else {
+            defaults.watermark_color.clone()
         },
         margin_top_mm: overrides.margin_top_mm.or(defaults.margin_top_mm),
         margin_bottom_mm: overrides.margin_bottom_mm.or(defaults.margin_bottom_mm),

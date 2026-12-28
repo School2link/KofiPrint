@@ -68,6 +68,7 @@ interface PrintStyle {
   watermark_text: string;
   watermark_position: WatermarkPosition;
   watermark_opacity: number;
+  watermark_color: string;
   margin_top_mm: number | null;
   margin_bottom_mm: number | null;
   margin_left_mm: number | null;
@@ -360,6 +361,7 @@ function defaultStyle(): PrintStyle {
     watermark_text: "",
     watermark_position: "diagonal",
     watermark_opacity: 35,
+    watermark_color: "#000000",
     margin_top_mm: null,
     margin_bottom_mm: null,
     margin_left_mm: null,
@@ -669,6 +671,19 @@ function createStyleForm(
     return input;
   };
 
+  const makeColor = (label: string, value: string): HTMLInputElement => {
+    const wrap = document.createElement("label");
+    wrap.className = "field";
+    const span = document.createElement("span");
+    span.textContent = label;
+    const input = document.createElement("input");
+    input.type = "color";
+    input.value = /^#[0-9a-f]{6}$/i.test(value) ? value : "#000000";
+    wrap.append(span, input);
+    grid.appendChild(wrap);
+    return input;
+  };
+
   const copiesInput = makeNumber("Copies (blank = inherit)", initial.copies?.toString() ?? "", "Inherit", "1");
   const collationSel = makeSelect(
     "Collation",
@@ -886,6 +901,7 @@ function createStyleForm(
     "10",
   );
   watermarkOpacityInput.max = "100";
+  const watermarkColorInput = makeColor("Watermark colour", initial.watermark_color);
   const marginTopInput = makeNumber(
     "Top margin (mm, blank = 12.7)",
     initial.margin_top_mm !== null && initial.margin_top_mm !== undefined ? String(initial.margin_top_mm) : "",
@@ -910,6 +926,46 @@ function createStyleForm(
     "12.7",
     "0",
   );
+  const marginPresetSel = makeSelect(
+    "Margin preset",
+    [
+      ["normal", "Normal margins (12.7 mm)"],
+      ["narrow", "Narrow margins (6.35 mm)"],
+      ["none", "No margins"],
+      ["custom", "Custom margins"],
+    ],
+    "normal",
+  );
+  const marginValues = [
+    marginTopInput,
+    marginBottomInput,
+    marginLeftInput,
+    marginRightInput,
+  ];
+  const syncMarginPreset = (): void => {
+    const values = marginValues.map((input) => input.value.trim());
+    if (values.every((value) => value === "")) {
+      marginPresetSel.value = "normal";
+    } else if (values.every((value) => Number.parseFloat(value) === 0)) {
+      marginPresetSel.value = "none";
+    } else if (values.every((value) => Number.parseFloat(value) === 6.35)) {
+      marginPresetSel.value = "narrow";
+    } else {
+      marginPresetSel.value = "custom";
+    }
+  };
+  syncMarginPreset();
+  marginPresetSel.addEventListener("change", () => {
+    const preset = marginPresetSel.value;
+    for (const input of marginValues) {
+      input.value =
+        preset === "normal" ? "" : preset === "narrow" ? "6.35" : preset === "none" ? "0" : input.value;
+    }
+    onChange();
+  });
+  for (const input of marginValues) {
+    input.addEventListener("input", syncMarginPreset);
+  }
   const wmMarginInput = makeNumber(
     "Watermark margin from edge (mm, blank = 8.5)",
     initial.watermark_margin_mm !== null && initial.watermark_margin_mm !== undefined
@@ -957,6 +1013,11 @@ function createStyleForm(
     colsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     rowsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     bindingSel.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value !== "booklet");
+    const layoutIsNormal = layoutSel.value === "normal";
+    marginPresetSel.closest(".field")?.classList.toggle("caps-hidden", layoutIsNormal);
+    for (const input of marginValues) {
+      input.closest(".field")?.classList.toggle("caps-hidden", layoutIsNormal);
+    }
   };
   layoutSel.addEventListener("change", updateLayoutVisibility);
   updateLayoutVisibility();
@@ -1071,6 +1132,7 @@ function createStyleForm(
       watermark_text: watermarkInput.value,
       watermark_position: watermarkPosSel.value as WatermarkPosition,
       watermark_opacity,
+      watermark_color: watermarkColorInput.value,
       margin_top_mm: parseOptionalFloat(marginTopInput, 0, 100),
       margin_bottom_mm: parseOptionalFloat(marginBottomInput, 0, 100),
       margin_left_mm: parseOptionalFloat(marginLeftInput, 0, 100),
@@ -1232,7 +1294,7 @@ async function openSettings(): Promise<void> {
       profilesLocationNote.textContent = `Profiles are saved automatically to: ${path}`;
     })
     .catch(() => {
-      profilesLocationNote.textContent = "Profiles are saved automatically to the app config folder.";
+      profilesLocationNote.textContent = "Profiles are saved automatically in the app's profiles folder.";
     });
 }
 
@@ -1458,6 +1520,36 @@ function renderQueue(state: ProgressEvent): void {
         ? `${job.format.toUpperCase()} · ${pages} pp`
         : job.format.toUpperCase();
     row.appendChild(formatCell);
+
+    // Copies
+    const copiesCell = document.createElement("td");
+    const copiesField = document.createElement("input");
+    copiesField.type = "number";
+    copiesField.min = "1";
+    copiesField.step = "1";
+    copiesField.className = "copies-field";
+    copiesField.disabled = !canEditStyle;
+    copiesField.setAttribute("aria-label", `Copies for ${job.file_name}`);
+    copiesField.value = String(
+      jobStyle(job).copies ?? settings.default_style.copies ?? 1,
+    );
+    copiesField.addEventListener("change", () => {
+      const copies = Math.max(1, Number.parseInt(copiesField.value, 10) || 1);
+      const style = clone(jobStyle(job));
+      style.copies = copies;
+      styleOverrides.set(job.id, style);
+      if (running && paused) {
+        void invoke<ProgressEvent>("update_job_styles", {
+          updates: [[job.id, clone(style)]],
+        })
+          .then((next) => render(next))
+          .catch((err) => showNotice(errorMessage(err)));
+      } else if (snapshot) {
+        render(snapshot);
+      }
+    });
+    copiesCell.appendChild(copiesField);
+    row.appendChild(copiesCell);
 
     // Print style summary
     const styleCell = document.createElement("td");
