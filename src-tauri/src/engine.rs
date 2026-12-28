@@ -550,7 +550,7 @@ impl<B: PrintBackend> BatchEngine<B> {
 
             // --- Cooldown ---------------------------------------------------
             let is_last = !self.with_state(|s| {
-                s.jobs.iter().any(|j| j.id != job_id && j.status == JobStatus::Queued)
+                s.jobs.iter().any(|j| j.id != *job_id && j.status == JobStatus::Queued)
             });
             let delay = job.per_job_delay_secs.unwrap_or(timing.post_job_delay_secs);
             let skipped = self.skip_requested;
@@ -807,6 +807,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let jobs = make_jobs(&dir, names);
         let state = Arc::new(Mutex::new(BatchState {
+            profile_id: "default".to_string(),
             jobs,
             phase: BatchPhase::Idle,
             is_paused: false,
