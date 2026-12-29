@@ -100,10 +100,6 @@ fn validate_pdf(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -123,6 +119,27 @@ fn parse_uint_at(bytes: &[u8], mut pos: usize) -> Option<usize> {
     } else {
         Some(value)
     }
+}
+
+fn find_trailer_startxref(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut search = 0usize;
+    let mut found = None;
+    while search + b"startxref".len() <= bytes.len() {
+        let Some(rel) = bytes[search..]
+            .windows(b"startxref".len())
+            .position(|w| w == b"startxref")
+        else {
+            break;
+        };
+        let sx = search + rel;
+        if let Some(xref_start) = parse_uint_at(bytes, sx + b"startxref".len()) {
+            if bytes.get(xref_start..xref_start + 4) == Some(b"xref") {
+                found = Some((sx, xref_start));
+            }
+        }
+        search = sx + b"startxref".len();
+    }
+    found
 }
 
 fn parse_slice_uint(slice: &[u8]) -> Option<u32> {
@@ -208,11 +225,7 @@ fn next_line(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
 /// Only the 10-digit offset fields are rewritten in place; anything we
 /// cannot verify (xref streams, /Prev chains, no majority delta) bails.
 fn repair_xref_offsets(bytes: &[u8]) -> Option<Vec<u8>> {
-    let sx = rfind_subslice(bytes, b"startxref")?;
-    let xref_start = parse_uint_at(bytes, sx + b"startxref".len())?;
-    if bytes.get(xref_start..xref_start + 4)? != b"xref" {
-        return None; // xref stream — cannot rewrite in place
-    }
+    let (sx, xref_start) = find_trailer_startxref(bytes)?;
     let mut pos = xref_start + 4;
     // Skip the EOL after "xref".
     if bytes.get(pos) == Some(&b'\r') && bytes.get(pos + 1) == Some(&b'\n') {
@@ -2822,8 +2835,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pdf = text_pdf_with_pages(dir.path(), 3);
         let mut bytes = std::fs::read(&pdf).unwrap();
-        let sx = rfind_subslice(&bytes, b"startxref").unwrap();
-        let xref_start = parse_uint_at(&bytes, sx + b"startxref".len()).unwrap();
+        let (_, xref_start) = find_trailer_startxref(&bytes).unwrap();
         assert_eq!(&bytes[xref_start..xref_start + 4], b"xref");
         let (_, mut pos) = next_line(&bytes, xref_start).unwrap();
         let (hdr_end, next) = next_line(&bytes, pos).unwrap();
@@ -2865,8 +2877,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pdf = text_pdf_with_pages(dir.path(), 3);
         let mut bytes = std::fs::read(&pdf).unwrap();
-        let sx = rfind_subslice(&bytes, b"startxref").unwrap();
-        let xref_start = parse_uint_at(&bytes, sx + b"startxref".len()).unwrap();
+        let (_, xref_start) = find_trailer_startxref(&bytes).unwrap();
         let (_, mut pos) = next_line(&bytes, xref_start).unwrap();
         let (hdr_end, next) = next_line(&bytes, pos).unwrap();
         let mut parts = bytes[pos..hdr_end].split(|b| b.is_ascii_whitespace());
