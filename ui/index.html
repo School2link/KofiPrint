@@ -9,6 +9,19 @@
   <body>
     <header class="topbar">
       <div class="brand">
+        <svg id="brandMark" class="brand-mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+          <clipPath id="bmClip"><rect x="0" y="10" width="32" height="22" /></clipPath>
+          <rect class="bm-tile" width="32" height="32" rx="7" />
+          <g clip-path="url(#bmClip)">
+            <g class="bm-stack">
+              <rect class="bm-back" x="12" y="10" width="12" height="12" rx="2" />
+              <rect class="bm-mid" x="10" y="10" width="12" height="14" rx="2" />
+              <rect class="bm-front" x="8" y="10" width="12" height="16" rx="2" />
+              <rect class="bm-feed" x="8" y="10" width="12" height="16" rx="2" />
+            </g>
+          </g>
+          <rect class="bm-slot" x="4" y="6" width="24" height="4" rx="2" />
+        </svg>
         <h1>KofiPrint</h1>
         <span class="subtitle">Batch Print</span>
       </div>

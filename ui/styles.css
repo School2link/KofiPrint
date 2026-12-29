@@ -24,6 +24,9 @@
   --warn-text: #93370d;
   --ok: #027a48;
   --radius: 8px;
+  --mark-sheet: #ffffff;
+  --mark-mid: #b2c4ec;
+  --mark-back: #7c9ade;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -52,6 +55,8 @@
     --warn-border: #8a6d1f;
     --warn-text: #fec84b;
     --ok: #32d583;
+    --mark-mid: #c6d3f6;
+    --mark-back: #9db4f0;
   }
 }
 
@@ -99,6 +104,44 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .brand { display: flex; align-items: baseline; gap: 8px; margin-right: 8px; }
 .brand h1 { font-size: 20px; margin: 0; }
 .brand .subtitle { color: var(--muted); font-size: 13px; }
+
+/* Header mark: same geometry as ui/brand/kofiprint-icon.svg */
+.brand-mark { width: 28px; height: 28px; flex: none; align-self: center; pointer-events: none; }
+.bm-tile { fill: var(--accent); }
+.bm-slot, .bm-front, .bm-feed { fill: var(--mark-sheet); }
+.bm-mid { fill: var(--mark-mid); }
+.bm-back { fill: var(--mark-back); }
+.bm-feed { opacity: 0; }
+.bm-stack { animation: bm-intro 0.6s ease-out 1; }
+
+/* Printing: a new sheet feeds out while the stack steps back one place */
+.printing .bm-feed { opacity: 1; animation: bm-feed 1.6s ease-in-out infinite; }
+.printing .bm-front { animation: bm-front 1.6s ease-in-out infinite; }
+.printing .bm-mid { animation: bm-mid 1.6s ease-in-out infinite; }
+.printing .bm-back { animation: bm-back 1.6s ease-in-out infinite; }
+
+@keyframes bm-intro { from { transform: translateY(-16px); } }
+@keyframes bm-feed {
+  0% { transform: translateY(-16px); }
+  70%, 100% { transform: translateY(0); }
+}
+@keyframes bm-front {
+  0% { transform: translate(0, 0); fill: var(--mark-sheet); }
+  70%, 100% { transform: translate(2px, -2px); fill: var(--mark-mid); }
+}
+@keyframes bm-mid {
+  0% { transform: translate(0, 0); fill: var(--mark-mid); }
+  70%, 100% { transform: translate(2px, -2px); fill: var(--mark-back); }
+}
+@keyframes bm-back {
+  0% { transform: translate(0, 0); opacity: 1; }
+  70%, 100% { transform: translate(2px, -2px); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand-mark * { animation: none !important; }
+  .brand-mark .bm-feed { opacity: 0; }
+}
 
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .field.grow { flex: 1 1 260px; }

@@ -1424,6 +1424,16 @@ function render(next: ProgressEvent): void {
 
   renderQueue(next);
   refreshSelectionUI();
+  updateBrandMark();
+}
+
+/** Animate the header mark while any profile is printing (not paused). */
+function updateBrandMark(): void {
+  const activeId = profilesOverview?.active_profile_id;
+  const here = snapshot?.phase === "running" && !snapshot.is_paused;
+  const elsewhere =
+    profilesOverview?.profiles.some((p) => p.id !== activeId && p.phase === "running" && !p.is_paused) ?? false;
+  document.getElementById("brandMark")?.classList.toggle("printing", here || elsewhere);
 }
 
 function refreshSelectionUI(): void {
@@ -2174,6 +2184,7 @@ function renderProfilesBar(): void {
   const activeProf = activeProfileSummary();
   deleteProfileBtn.disabled =
     profilesOverview.profiles.length <= 1 || activeProf?.phase === "running";
+  updateBrandMark();
 }
 
 async function switchToProfile(profileId: string): Promise<void> {
