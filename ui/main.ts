@@ -220,6 +220,8 @@ const clearBtn = $<HTMLButtonElement>("clearBtn");
 const bulkBar = $<HTMLDivElement>("bulkBar");
 const bulkText = $<HTMLSpanElement>("bulkText");
 const bulkStyleBtn = $<HTMLButtonElement>("bulkStyleBtn");
+const bulkCopiesInput = $<HTMLInputElement>("bulkCopiesInput");
+const bulkCopiesBtn = $<HTMLButtonElement>("bulkCopiesBtn");
 const bulkMoveUpBtn = $<HTMLButtonElement>("bulkMoveUpBtn");
 const bulkMoveDownBtn = $<HTMLButtonElement>("bulkMoveDownBtn");
 const bulkRemoveBtn = $<HTMLButtonElement>("bulkRemoveBtn");
@@ -244,8 +246,13 @@ const profileTabs = $<HTMLDivElement>("profileTabs");
 const newProfileBtn = $<HTMLButtonElement>("newProfileBtn");
 const renameProfileBtn = $<HTMLButtonElement>("renameProfileBtn");
 const deleteProfileBtn = $<HTMLButtonElement>("deleteProfileBtn");
-const saveWorkspaceBtn = $<HTMLButtonElement>("saveWorkspaceBtn");
-const openWorkspaceBtn = $<HTMLButtonElement>("openWorkspaceBtn");
+const viewSavedProfilesBtn = $<HTMLButtonElement>("viewSavedProfilesBtn");
+const savedProfilesModal = $<HTMLDivElement>("savedProfilesModal");
+const savedProfilesClose = $<HTMLButtonElement>("savedProfilesClose");
+const savedProfilesDone = $<HTMLButtonElement>("savedProfilesDone");
+const savedProfileSearch = $<HTMLInputElement>("savedProfileSearch");
+const savedProfilesList = $<HTMLDivElement>("savedProfilesList");
+const savedProfilesLocation = $<HTMLParagraphElement>("savedProfilesLocation");
 const orchestrateBtn = $<HTMLButtonElement>("orchestrateBtn");
 const profilesModal = $<HTMLDivElement>("profilesModal");
 const profilesModalClose = $<HTMLButtonElement>("profilesModalClose");
@@ -253,7 +260,7 @@ const profilesModalCancel = $<HTMLButtonElement>("profilesModalCancel");
 const multiPrinterModeSelect = $<HTMLSelectElement>("multiPrinterModeSelect");
 const profilesOrderBody = $<HTMLTableSectionElement>("profilesOrderBody");
 const startAllProfilesBtn = $<HTMLButtonElement>("startAllProfilesBtn");
-const profileSearch = $<HTMLInputElement>("profileSearch");
+let profileNameTargetId: string | null = null;
 const addFilesNewProfileBtn = $<HTMLButtonElement>("addFilesNewProfileBtn");
 const copySettingsBtn = $<HTMLButtonElement>("copySettingsBtn");
 const copySettingsModal = $<HTMLDivElement>("copySettingsModal");
@@ -598,9 +605,20 @@ function createStyleForm(
   onChange: () => void,
 ): StyleForm {
   container.replaceChildren();
-  const grid = document.createElement("div");
-  grid.className = "form-grid";
-  container.appendChild(grid);
+  // Fields are grouped under labelled sub-sections; `section()` switches
+  // the grid that the make* helpers below append to.
+  let activeGrid: HTMLDivElement = document.createElement("div");
+  const section = (title: string): void => {
+    const heading = document.createElement("h3");
+    heading.className = "style-section-title";
+    heading.textContent = title;
+    container.appendChild(heading);
+    activeGrid = document.createElement("div");
+    activeGrid.className = "form-grid";
+    container.appendChild(activeGrid);
+  };
+  section("Copies & collation");
+  let layoutSectionGrid: HTMLDivElement = activeGrid;
 
   const makeSelect = (
     label: string,
@@ -620,7 +638,7 @@ function createStyleForm(
     }
     select.value = value;
     wrap.append(span, select);
-    grid.appendChild(wrap);
+    activeGrid.appendChild(wrap);
     return select;
   };
 
@@ -640,7 +658,7 @@ function createStyleForm(
     input.placeholder = placeholder;
     input.value = value;
     wrap.append(span, input);
-    grid.appendChild(wrap);
+    activeGrid.appendChild(wrap);
     return input;
   };
 
@@ -654,7 +672,7 @@ function createStyleForm(
     input.placeholder = placeholder;
     input.value = value;
     wrap.append(span, input);
-    grid.appendChild(wrap);
+    activeGrid.appendChild(wrap);
     return input;
   };
 
@@ -667,7 +685,7 @@ function createStyleForm(
     const span = document.createElement("span");
     span.textContent = label;
     wrap.append(input, span);
-    grid.appendChild(wrap);
+    activeGrid.appendChild(wrap);
     return input;
   };
 
@@ -680,7 +698,7 @@ function createStyleForm(
     input.type = "color";
     input.value = /^#[0-9a-f]{6}$/i.test(value) ? value : "#000000";
     wrap.append(span, input);
-    grid.appendChild(wrap);
+    activeGrid.appendChild(wrap);
     return input;
   };
 
@@ -694,6 +712,7 @@ function createStyleForm(
     ],
     initial.collation,
   );
+  section("Paper, colour & trays");
   const colorSel = makeSelect(
     "Colour",
     [
@@ -703,6 +722,7 @@ function createStyleForm(
     ],
     initial.color,
   );
+  section("Sides, orientation & scaling");
   const duplexSel = makeSelect(
     "Sides",
     [
@@ -750,6 +770,7 @@ function createStyleForm(
     ],
     initial.scale,
   );
+  section("Pages & order");
   const rangeInput = makeText("Page range", initial.page_range, "All pages (e.g. 1,3-5,last)");
   const oddEvenSel = makeSelect(
     "Pages",
@@ -764,6 +785,8 @@ function createStyleForm(
   const skipRepeatedCb = makeCheckbox("Skip repeated pages", initial.skip_repeated_pages);
   const removeBlankCb = makeCheckbox("Skip blank pages", initial.remove_blank_pages);
   const extraEvenCb = makeCheckbox("Pad odd pages for duplex", initial.extra_empty_even_page);
+  section("Layout & margins");
+  layoutSectionGrid = activeGrid;
   const cutMarksCb = makeCheckbox("Print corner cut marks", initial.cut_marks);
   const layoutSel = makeSelect(
     "Layout",
@@ -778,7 +801,7 @@ function createStyleForm(
   // N-up grid fields
   const layoutWrap = document.createElement("div");
   layoutWrap.className = "form-grid layout-fields";
-  grid.appendChild(layoutWrap);
+  activeGrid.appendChild(layoutWrap);
   const subField = (parent: HTMLElement, label: string, control: HTMLElement): void => {
     const wrap = document.createElement("label");
     wrap.className = "field";
@@ -874,6 +897,7 @@ function createStyleForm(
     ],
     initial.cover_page,
   );
+  section("Overlays — watermark & page numbers");
   const watermarkInput = makeText(
     "Watermark / stamp",
     initial.watermark_text,
@@ -953,6 +977,12 @@ function createStyleForm(
     } else {
       marginPresetSel.value = "custom";
     }
+    // The four mm inputs are only needed for a custom preset; the chosen
+    // preset values stay in the (hidden) inputs either way.
+    const showCustom = marginPresetSel.value === "custom";
+    for (const input of marginValues) {
+      input.closest(".field")?.classList.toggle("caps-hidden", !showCustom);
+    }
   };
   syncMarginPreset();
   marginPresetSel.addEventListener("change", () => {
@@ -961,10 +991,23 @@ function createStyleForm(
       input.value =
         preset === "normal" ? "" : preset === "narrow" ? "6.35" : preset === "none" ? "0" : input.value;
     }
+    syncMarginPreset();
     onChange();
   });
   for (const input of marginValues) {
     input.addEventListener("input", syncMarginPreset);
+  }
+  // Margin controls visually belong to Layout & margins (created after the
+  // overlay fields in code, so move their wrappers into that section grid).
+  marginPresetSel.title =
+    "Normal = 12.7 mm (unchanged pass-through), Narrow = 6.35 mm, None = 0 mm (borderless; your printer may still enforce its own minimum margin).";
+  {
+    const presetWrap = marginPresetSel.closest(".field");
+    if (presetWrap) layoutSectionGrid.appendChild(presetWrap);
+    for (const input of marginValues) {
+      const wrap = input.closest(".field");
+      if (wrap) layoutSectionGrid.appendChild(wrap);
+    }
   }
   const wmMarginInput = makeNumber(
     "Watermark margin from edge (mm, blank = 8.5)",
@@ -1013,11 +1056,9 @@ function createStyleForm(
     colsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     rowsInput.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value === "booklet");
     bindingSel.closest(".field")?.classList.toggle("caps-hidden", layoutSel.value !== "booklet");
-    const layoutIsNormal = layoutSel.value === "normal";
-    marginPresetSel.closest(".field")?.classList.toggle("caps-hidden", layoutIsNormal);
-    for (const input of marginValues) {
-      input.closest(".field")?.classList.toggle("caps-hidden", layoutIsNormal);
-    }
+    // Margin preset is always visible (easy Normal/Narrow/None choice);
+    // its mm inputs show only for Custom — see syncMarginPreset.
+    syncMarginPreset();
   };
   layoutSel.addEventListener("change", updateLayoutVisibility);
   updateLayoutVisibility();
@@ -1292,9 +1333,12 @@ async function openSettings(): Promise<void> {
   void invoke<string>("get_profiles_location")
     .then((path) => {
       profilesLocationNote.textContent = `Profiles are saved automatically to: ${path}`;
+      savedProfilesLocation.textContent = `Saved in the app profiles folder: ${path}`;
     })
     .catch(() => {
       profilesLocationNote.textContent = "Profiles are saved automatically in the app's profiles folder.";
+      savedProfilesLocation.textContent =
+        "Saved automatically in the app's profiles folder.";
     });
 }
 
@@ -1512,13 +1556,16 @@ function renderQueue(state: ProgressEvent): void {
     }
     row.appendChild(nameCell);
 
-    // Format / pages
+    // Format / pages — never show a bogus "0 pp"; unknown stays "—".
     const formatCell = document.createElement("td");
     const pages = job.metadata.page_count;
     formatCell.textContent =
-      pages !== null && (job.format === "pdf" || job.format === "docx")
-        ? `${job.format.toUpperCase()} · ${pages} pp`
+      job.format === "pdf" || job.format === "docx"
+        ? `${job.format.toUpperCase()} · ${pages !== null && pages > 0 ? pages : "—"} pp`
         : job.format.toUpperCase();
+    if (pages === null || pages === 0) {
+      formatCell.title = "Page count could not be read for this file";
+    }
     row.appendChild(formatCell);
 
     // Copies
@@ -2091,17 +2138,8 @@ function renderProfilesBar(): void {
   if (!profilesOverview) return;
   profileTabs.replaceChildren();
   const activeId = profilesOverview.active_profile_id;
-  const query = profileSearch.value.trim().toLowerCase();
-  const visible = query
-    ? profilesOverview.profiles.filter((p) => p.name.toLowerCase().includes(query))
-    : profilesOverview.profiles;
-  if (visible.length === 0) {
-    const none = document.createElement("span");
-    none.className = "muted-note";
-    none.textContent = `No profiles match "${profileSearch.value.trim()}"`;
-    profileTabs.appendChild(none);
-  }
-  for (const prof of visible) {
+  // Search lives in the saved-profiles browser, not the compact tab bar.
+  for (const prof of profilesOverview.profiles) {
     const tab = document.createElement("button");
     tab.type = "button";
     tab.className = prof.id === activeId ? "profile-tab active" : "profile-tab";
@@ -2129,27 +2167,138 @@ function renderProfilesBar(): void {
 
     tab.addEventListener("click", () => {
       if (prof.id === activeId) return;
-      void (async () => {
-        try {
-          selectedIds.clear();
-          anchorId = null;
-          delayOverrides.clear();
-          styleOverrides.clear();
-          const snap = await invoke<ProgressEvent>("switch_profile", { profileId: prof.id });
-          await refreshProfilesOverview();
-          const nextProf = activeProfileSummary();
-          if (nextProf) applyProfileSummaryToSettings(nextProf);
-          render(snap);
-        } catch (err) {
-          showNotice(errorMessage(err));
-        }
-      })();
+      void switchToProfile(prof.id);
     });
     profileTabs.appendChild(tab);
   }
   const activeProf = activeProfileSummary();
   deleteProfileBtn.disabled =
     profilesOverview.profiles.length <= 1 || activeProf?.phase === "running";
+}
+
+async function switchToProfile(profileId: string): Promise<void> {
+  try {
+    selectedIds.clear();
+    anchorId = null;
+    delayOverrides.clear();
+    styleOverrides.clear();
+    const snap = await invoke<ProgressEvent>("switch_profile", { profileId });
+    await refreshProfilesOverview();
+    const nextProf = activeProfileSummary();
+    if (nextProf) applyProfileSummaryToSettings(nextProf);
+    render(snap);
+    renderProfilesBar();
+  } catch (err) {
+    showNotice(errorMessage(err));
+  }
+}
+
+function openRenameProfile(prof: ProfileSummary): void {
+  profileNameMode = "rename";
+  profileNameTargetId = prof.id;
+  profileNameModalTitle.textContent = "Rename Profile";
+  profileNameInput.value = prof.name;
+  const copyField = profileCopySource.closest(".field") as HTMLElement | null;
+  if (copyField) copyField.hidden = true;
+  profileNameSave.textContent = "Rename";
+  profileNameModal.hidden = false;
+  profileNameInput.focus();
+}
+
+function renderSavedProfiles(): void {
+  if (!profilesOverview) return;
+  const query = savedProfileSearch.value.trim().toLowerCase();
+  const visible = query
+    ? profilesOverview.profiles.filter(
+        (p) =>
+          p.name.toLowerCase().includes(query) ||
+          (p.printer ?? "").toLowerCase().includes(query),
+      )
+    : profilesOverview.profiles;
+  const activeId = profilesOverview.active_profile_id;
+  savedProfilesList.replaceChildren();
+  if (visible.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "saved-profiles-empty";
+    empty.textContent = query
+      ? `No saved profiles match "${savedProfileSearch.value.trim()}"`
+      : "No saved profiles yet — create one with + New Profile.";
+    savedProfilesList.appendChild(empty);
+    return;
+  }
+  for (const prof of visible) {
+    const isActive = prof.id === activeId;
+    const row = document.createElement("div");
+    row.className = isActive ? "saved-profile-row active" : "saved-profile-row";
+
+    const main = document.createElement("div");
+    main.className = "saved-profile-main";
+    const nameEl = document.createElement("div");
+    nameEl.className = "saved-profile-name";
+    nameEl.textContent = prof.name;
+    if (isActive) {
+      const badge = document.createElement("span");
+      badge.className = "saved-profile-badge";
+      badge.textContent = "Active";
+      nameEl.appendChild(badge);
+    }
+    const meta = document.createElement("div");
+    meta.className = "saved-profile-meta";
+    meta.textContent = `${prof.queued_count} queued · ${prof.total_count} files · ${
+      prof.printer ?? "No printer"
+    }`;
+    main.append(nameEl, meta);
+
+    const actions = document.createElement("span");
+    actions.className = "saved-profile-actions";
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "small";
+    openBtn.textContent = isActive ? "Active" : "Open";
+    openBtn.disabled = isActive;
+    openBtn.setAttribute("aria-label", `Open profile ${prof.name}`);
+    openBtn.addEventListener("click", () => {
+      void switchToProfile(prof.id).then(() => renderSavedProfiles());
+    });
+    const renameBtn = document.createElement("button");
+    renameBtn.type = "button";
+    renameBtn.className = "small";
+    renameBtn.textContent = "Rename";
+    renameBtn.setAttribute("aria-label", `Rename profile ${prof.name}`);
+    renameBtn.addEventListener("click", () => openRenameProfile(prof));
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "small danger-ghost";
+    deleteBtn.textContent = "Delete";
+    deleteBtn.disabled = profilesOverview.profiles.length <= 1 || prof.phase === "running";
+    deleteBtn.setAttribute("aria-label", `Delete profile ${prof.name}`);
+    deleteBtn.addEventListener("click", () => {
+      void (async () => {
+        const ok = await confirmAction(
+          "Delete profile?",
+          `Delete profile "${prof.name}" and all files in its queue? This cannot be undone.`,
+          "Delete profile",
+          true,
+        );
+        if (!ok) return;
+        try {
+          profilesOverview = await invoke<ProfilesOverview>("delete_profile", {
+            profileId: prof.id,
+          });
+          const nextProf = activeProfileSummary();
+          if (nextProf) applyProfileSummaryToSettings(nextProf);
+          render(await invoke<ProgressEvent>("get_snapshot"));
+          renderProfilesBar();
+          renderSavedProfiles();
+        } catch (err) {
+          showNotice(errorMessage(err));
+        }
+      })();
+    });
+    actions.append(openBtn, renameBtn, deleteBtn);
+    row.append(main, actions);
+    savedProfilesList.appendChild(row);
+  }
 }
 
 function fillProfileSelect(
@@ -2512,6 +2661,26 @@ async function init(): Promise<void> {
   checkUpdatesBtn.addEventListener("click", () => void checkForUpdates(true));
 
   bulkStyleBtn.addEventListener("click", () => openStyleEditor(Array.from(selectedIds)));
+  bulkCopiesBtn.addEventListener("click", () => {
+    if (!snapshot || selectedIds.size === 0) return;
+    const copies = Math.max(1, Number.parseInt(bulkCopiesInput.value, 10) || 1);
+    const updates: Array<[string, PrintStyle]> = [];
+    for (const job of snapshot.jobs) {
+      if (!selectedIds.has(job.id)) continue;
+      const style = clone(jobStyle(job));
+      style.copies = copies;
+      styleOverrides.set(job.id, style);
+      updates.push([job.id, clone(style)]);
+    }
+    if (snapshot.phase === "running" && snapshot.is_paused && updates.length > 0) {
+      void invoke<ProgressEvent>("update_job_styles", { updates })
+        .then((next) => render(next))
+        .catch((err) => showNotice(errorMessage(err)));
+    } else if (snapshot) {
+      render(snapshot);
+    }
+    showNotice(`Set ${copies} ${copies === 1 ? "copy" : "copies"} on ${updates.length} selected file(s).`);
+  });
   bulkMoveUpBtn.addEventListener("click", () => void moveSelected("up"));
   bulkMoveDownBtn.addEventListener("click", () => void moveSelected("down"));
   bulkRemoveBtn.addEventListener("click", () => void removeSelected());
@@ -2521,7 +2690,6 @@ async function init(): Promise<void> {
     refreshSelectionUI();
   });
   bulkStatusBtn.addEventListener("click", () => void setSelectedStatus());
-  profileSearch.addEventListener("input", () => renderProfilesBar());
   copySettingsBtn.addEventListener("click", () => openCopySettingsModal());
   copySettingsClose.addEventListener("click", () => {
     copySettingsModal.hidden = true;
@@ -2601,6 +2769,20 @@ async function init(): Promise<void> {
   });
 
   settingsBtn.addEventListener("click", () => void openSettings());
+  // Settings accordion: exactly one category open at a time (the `name`
+  // attribute groups <details> natively; this covers older WebViews).
+  document
+    .querySelectorAll<HTMLDetailsElement>("#settingsModal details.settings-card")
+    .forEach((card) => {
+      card.addEventListener("toggle", () => {
+        if (!card.open) return;
+        document
+          .querySelectorAll<HTMLDetailsElement>("#settingsModal details.settings-card")
+          .forEach((other) => {
+            if (other !== card) other.open = false;
+          });
+      });
+    });
   settingsClose.addEventListener("click", () => {
     settingsModal.hidden = true;
   });
@@ -2627,16 +2809,25 @@ async function init(): Promise<void> {
     populateSettingsModal();
     showNotice("Defaults restored in the dialog — Save settings to persist.");
   });
+  // Export/Import here are the ONLY profile actions that use a file dialog:
+  // they share a portable settings package with other users. Internal saved
+  // profiles auto-save in the app profiles folder (View saved profiles…).
   settingsExportBtn.addEventListener("click", () => {
     void (async () => {
       try {
+        const prof = activeProfileSummary();
+        const stamp = prof?.name.replace(/[^a-z0-9_-]/gi, "_") ?? "profile";
         const path = await save({
-          defaultPath: "kofiprint-settings.json",
-          filters: [{ name: "KofiPrint settings", extensions: ["json"] }],
+          defaultPath: `${stamp}.kofiprofile.json`,
+          filters: [{ name: "KofiPrint Profile", extensions: ["json"] }],
         });
         if (typeof path !== "string") return;
-        await invoke("save_profile", { path, settings: gatherModalSettings() });
-        showNotice(`Profile exported to ${path}`);
+        await invoke("export_portable_profile", {
+          profileId: prof?.id ?? profilesOverview?.active_profile_id ?? "",
+          settings: gatherModalSettings(),
+          path,
+        });
+        showNotice(`Profile exported to ${path} — send this file to another user to share these settings.`);
       } catch (err) {
         showNotice(errorMessage(err));
       }
@@ -2648,12 +2839,21 @@ async function init(): Promise<void> {
         const selected = await open({
           multiple: false,
           directory: false,
-          filters: [{ name: "KofiPrint settings", extensions: ["json"] }],
+          filters: [{ name: "KofiPrint Profile", extensions: ["json"] }],
         });
         if (typeof selected !== "string") return;
-        modalSettings = await invoke<AppSettings>("load_profile", { path: selected });
+        profilesOverview = await invoke<ProfilesOverview>("import_portable_profile", {
+          path: selected,
+        });
+        const nextProf = activeProfileSummary();
+        if (nextProf) applyProfileSummaryToSettings(nextProf);
+        modalSettings = syncTopbarInto(settings);
         populateSettingsModal();
-        showNotice("Profile imported — Save settings to persist.");
+        render(await invoke<ProgressEvent>("get_snapshot"));
+        renderProfilesBar();
+        showNotice(
+          `Imported profile "${nextProf?.name ?? ""}" — saved in your profiles folder and now active. Save settings to keep these values as the app defaults too.`,
+        );
       } catch (err) {
         showNotice(errorMessage(err));
       }
@@ -2748,14 +2948,7 @@ async function init(): Promise<void> {
   renameProfileBtn.addEventListener("click", () => {
     const prof = activeProfileSummary();
     if (!prof) return;
-    profileNameMode = "rename";
-    profileNameModalTitle.textContent = "Rename Profile";
-    profileNameInput.value = prof.name;
-    const copyField = profileCopySource.closest(".field") as HTMLElement | null;
-    if (copyField) copyField.hidden = true;
-    profileNameSave.textContent = "Rename";
-    profileNameModal.hidden = false;
-    profileNameInput.focus();
+    openRenameProfile(prof);
   });
   profileNameClose.addEventListener("click", () => {
     profileNameModal.hidden = true;
@@ -2786,15 +2979,17 @@ async function init(): Promise<void> {
           if (nextProf) applyProfileSummaryToSettings(nextProf);
           render(await invoke<ProgressEvent>("get_snapshot"));
         } else {
-          const prof = activeProfileSummary();
-          if (prof) {
+          const targetId = profileNameTargetId ?? activeProfileSummary()?.id;
+          if (targetId) {
             profilesOverview = await invoke<ProfilesOverview>("rename_profile", {
-              profileId: prof.id,
+              profileId: targetId,
               name,
             });
           }
         }
+        profileNameTargetId = null;
         renderProfilesBar();
+        if (!savedProfilesModal.hidden) renderSavedProfiles();
       } catch (err) {
         showNotice(errorMessage(err));
       }
@@ -2822,46 +3017,37 @@ async function init(): Promise<void> {
       }
     })();
   });
-  saveWorkspaceBtn.addEventListener("click", () => {
-    const prof = activeProfileSummary();
-    if (!prof) return;
+  // Saved profiles live in the app profiles folder and save automatically —
+  // browsing/searching them never opens a file dialog. Sharing a profile
+  // with another user is Settings → Export/Import profile (only there).
+  viewSavedProfilesBtn.addEventListener("click", () => {
     void (async () => {
       try {
         await syncActiveProfileSettings();
-        const path = await save({
-          defaultPath: `${prof.name.replace(/[^a-z0-9_-]/gi, "_")}.kofiprofile.json`,
-          filters: [{ name: "KofiPrint Profile", extensions: ["json"] }],
-        });
-        if (typeof path !== "string") return;
-        await invoke("export_workspace_profile", { profileId: prof.id, path });
-        showNotice(`Profile "${prof.name}" saved to ${path}`);
-      } catch (err) {
-        showNotice(errorMessage(err));
+      } catch {
+        // Best effort: opening the browser matters more.
       }
+      await refreshProfilesOverview();
+      renderSavedProfiles();
+      savedProfilesModal.hidden = false;
+      savedProfileSearch.focus();
+      void invoke<string>("get_profiles_location")
+        .then((path) => {
+          savedProfilesLocation.textContent = `Saved in the app profiles folder: ${path}`;
+        })
+        .catch(() => {
+          savedProfilesLocation.textContent =
+            "Saved automatically in the app's profiles folder.";
+        });
     })();
   });
-  openWorkspaceBtn.addEventListener("click", () => {
-    void (async () => {
-      try {
-        const selected = await open({
-          multiple: false,
-          directory: false,
-          filters: [{ name: "KofiPrint Profile", extensions: ["json"] }],
-        });
-        if (typeof selected !== "string") return;
-        profilesOverview = await invoke<ProfilesOverview>("import_workspace_profile", {
-          path: selected,
-        });
-        const nextProf = activeProfileSummary();
-        if (nextProf) applyProfileSummaryToSettings(nextProf);
-        render(await invoke<ProgressEvent>("get_snapshot"));
-        renderProfilesBar();
-        showNotice(`Opened profile "${nextProf?.name ?? ""}"`);
-      } catch (err) {
-        showNotice(errorMessage(err));
-      }
-    })();
+  savedProfilesClose.addEventListener("click", () => {
+    savedProfilesModal.hidden = true;
   });
+  savedProfilesDone.addEventListener("click", () => {
+    savedProfilesModal.hidden = true;
+  });
+  savedProfileSearch.addEventListener("input", () => renderSavedProfiles());
   orchestrateBtn.addEventListener("click", () => {
     void syncActiveProfileSettings().then(() => {
       renderProfilesModal();

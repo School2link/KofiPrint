@@ -60,6 +60,41 @@ pub fn recover_interrupted_jobs(store: &mut ProfilesStore) {
     }
 }
 
+/// Repair page counts persisted by older builds (notably the bogus
+/// `Some(0)`): re-extract from the source file when it still exists.
+/// Only the count/dimensions are healed; everything else is untouched.
+pub fn heal_page_counts(store: &mut ProfilesStore) {
+    for profile in &mut store.profiles {
+        for job in &mut profile.jobs {
+            if matches!(job.metadata.page_count, Some(0) | None) {
+                let path = Path::new(&job.source_path);
+                if path.exists() {
+                    let fresh = crate::converter::extract_metadata(path, job.format);
+                    if fresh.page_count.map(|n| n > 0).unwrap_or(false) {
+                        job.metadata.page_count = fresh.page_count;
+                        if job.metadata.image_width_px.is_none() {
+                            job.metadata.image_width_px = fresh.image_width_px;
+                        }
+                        if job.metadata.image_height_px.is_none() {
+                            job.metadata.image_height_px = fresh.image_height_px;
+                        }
+                        if job.metadata.page_width_mm.is_none() {
+                            job.metadata.page_width_mm = fresh.page_width_mm;
+                        }
+                        if job.metadata.page_height_mm.is_none() {
+                            job.metadata.page_height_mm = fresh.page_height_mm;
+                        }
+                    } else {
+                        job.metadata.page_count = None;
+                    }
+                } else {
+                    job.metadata.page_count = None;
+                }
+            }
+        }
+    }
+}
+
 pub fn load_profiles_store(path: &Path, fallback_settings: &AppSettings) -> ProfilesStore {
     let Ok(text) = std::fs::read_to_string(path) else {
         let def = default_profile_from_settings(fallback_settings);
@@ -72,6 +107,7 @@ pub fn load_profiles_store(path: &Path, fallback_settings: &AppSettings) -> Prof
     };
     match serde_json::from_str::<ProfilesStore>(&text) {
         Ok(mut store) => {
+            heal_page_counts(&mut store);
             recover_interrupted_jobs(&mut store);
             store
         }
@@ -109,7 +145,7 @@ mod tests {
     fn recovers_interrupted_jobs_on_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profiles.json");
-        let mut store = ProfilesStore {
+        let store = ProfilesStore {
             version: 1,
             active_profile_id: "p1".to_string(),
             multi_printer_mode: MultiPrinterMode::Parallel,
@@ -159,5 +195,53 @@ mod tests {
         assert_eq!(loaded.profiles[0].jobs[0].status, JobStatus::Completed);
         assert_eq!(loaded.profiles[0].jobs[1].status, JobStatus::Queued);
         assert_eq!(loaded.profiles[0].jobs[1].spool_job_id, None);
+    }
+
+    #[test]
+    fn heal_repairs_zero_page_counts() {
+        use crate::models::PageSize;
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("heal-me.pdf");
+        crate::converter::make_text_pdf(
+            &pdf,
+            &["line one".to_string(), "line two".to_string()],
+            PageSize::A4,
+        )
+        .unwrap();
+        let mut store = ProfilesStore {
+            version: 1,
+            active_profile_id: "p1".to_string(),
+            multi_printer_mode: MultiPrinterMode::Parallel,
+            profiles: vec![ProfileData {
+                id: "p1".to_string(),
+                name: "Heal".to_string(),
+                printer: None,
+                timing: Default::default(),
+                default_style: PrintStyle::default(),
+                recursive_folders: false,
+                report_page: false,
+                remove_printed_items: false,
+                post_processing: Default::default(),
+                priority_order: 0,
+                jobs: vec![PrintJob {
+                    id: "j1".to_string(),
+                    source_path: pdf.to_string_lossy().into_owned(),
+                    file_name: "heal-me.pdf".to_string(),
+                    format: FileFormat::Pdf,
+                    status: JobStatus::Queued,
+                    per_job_delay_secs: None,
+                    spool_job_id: None,
+                    error: None,
+                    warning: None,
+                    metadata: FileMetadata {
+                        page_count: Some(0),
+                        ..Default::default()
+                    },
+                    print_style: PrintStyle::default(),
+                }],
+            }],
+        };
+        heal_page_counts(&mut store);
+        assert_eq!(store.profiles[0].jobs[0].metadata.page_count, Some(1));
     }
 }

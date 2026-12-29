@@ -129,10 +129,6 @@ impl<B: PrintBackend> BatchEngine<B> {
         });
     }
 
-    fn get_job(&self, job_id: &str) -> Option<PrintJob> {
-        self.with_state(|s| s.jobs.iter().find(|j| j.id == job_id).cloned())
-    }
-
     /// Record a control command without interrupting the running step.
     /// Pause/cancel are honoured at the next safe boundary; Skip is remembered
     /// for the upcoming cooldown.

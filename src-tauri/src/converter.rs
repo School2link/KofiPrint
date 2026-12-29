@@ -74,6 +74,9 @@ fn needs_transform(style: &PrintStyle) -> bool {
         || style.skip_repeated_pages
         || style.remove_blank_pages
         || style.layout != LayoutMode::Normal
+        // Explicit non-normal margins inset even 1-page-per-sheet output;
+        // the default (blank = 12.7 mm) stays an untouched pass-through.
+        || (style.layout == LayoutMode::Normal && margins_active(style))
         || style.cover_page != CoverPageMode::None
         || style.extra_empty_even_page
         || style.cut_marks
@@ -97,6 +100,271 @@ fn validate_pdf(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn parse_uint_at(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0) {
+        pos += 1;
+    }
+    let start = pos;
+    let mut value: usize = 0;
+    while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((bytes[pos] - b'0') as usize)?;
+        pos += 1;
+    }
+    if pos == start {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn parse_slice_uint(slice: &[u8]) -> Option<u32> {
+    std::str::from_utf8(slice).ok()?.trim().parse().ok()
+}
+
+/// Scan for indirect-object headers (`<num> <gen> obj` at line start),
+/// returning first-seen offsets keyed by (num, gen).
+fn scan_indirect_objects(bytes: &[u8]) -> HashMap<(u32, u16), u32> {
+    let mut map: HashMap<(u32, u16), u32> = HashMap::new();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if &bytes[i..i + 3] == b"obj" {
+            let after_ok = bytes
+                .get(i + 3)
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0));
+            if after_ok {
+                if let Some((num, gen, start)) = parse_indirect_header_before(bytes, i) {
+                    map.entry((num, gen)).or_insert(start as u32);
+                }
+            }
+        }
+        i += 1;
+    }
+    map
+}
+
+fn parse_indirect_header_before(bytes: &[u8], obj_pos: usize) -> Option<(u32, u16, usize)> {
+    // bytes[obj_pos..] starts "obj"; walk back over "<num> <gen> ".
+    let mut j = obj_pos;
+    if j == 0 || bytes[j - 1] != b' ' {
+        return None;
+    }
+    j -= 1;
+    let gen_end = j;
+    while j > 0 && bytes[j - 1].is_ascii_digit() {
+        j -= 1;
+    }
+    if j == gen_end {
+        return None;
+    }
+    let gen: u16 = parse_slice_uint(&bytes[j..gen_end])?.try_into().ok()?;
+    if j == 0 || bytes[j - 1] != b' ' {
+        return None;
+    }
+    j -= 1;
+    let num_end = j;
+    while j > 0 && bytes[j - 1].is_ascii_digit() {
+        j -= 1;
+    }
+    if j == num_end {
+        return None;
+    }
+    let num = parse_slice_uint(&bytes[j..num_end])?;
+    // Header must start at the beginning of a line.
+    if j > 0 && !matches!(bytes[j - 1], b'\n' | b'\r') {
+        return None;
+    }
+    Some((num, gen, j))
+}
+
+struct XrefEntryPos {
+    digit_pos: usize,
+    num: u32,
+    gen: u16,
+    offset: u32,
+    kind: u8,
+}
+
+fn next_line(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
+    // Returns (content_end_excluding_cr, next_pos_after_lf).
+    let nl = bytes[pos..].iter().position(|b| *b == b'\n').map(|o| pos + o)?;
+    let mut end = nl;
+    if end > pos && bytes[end - 1] == b'\r' {
+        end -= 1;
+    }
+    Some((end, nl + 1))
+}
+
+/// Repair a classic xref table whose entry offsets are all shifted by the
+/// same small delta (e.g. Microsoft Print to PDF counts the header newline
+/// wrong, so every offset is off by one and lopdf reads zero objects).
+/// Only the 10-digit offset fields are rewritten in place; anything we
+/// cannot verify (xref streams, /Prev chains, no majority delta) bails.
+fn repair_xref_offsets(bytes: &[u8]) -> Option<Vec<u8>> {
+    let sx = rfind_subslice(bytes, b"startxref")?;
+    let xref_start = parse_uint_at(bytes, sx + b"startxref".len())?;
+    if bytes.get(xref_start..xref_start + 4)? != b"xref" {
+        return None; // xref stream — cannot rewrite in place
+    }
+    let mut pos = xref_start + 4;
+    // Skip the EOL after "xref".
+    if bytes.get(pos) == Some(&b'\r') && bytes.get(pos + 1) == Some(&b'\n') {
+        pos += 2;
+    } else if matches!(bytes.get(pos), Some(b'\n' | b'\r')) {
+        pos += 1;
+    } else {
+        return None;
+    }
+    let mut entries: Vec<XrefEntryPos> = Vec::new();
+    let trailer_start;
+    loop {
+        let (line_end, next) = next_line(bytes, pos)?;
+        let line = &bytes[pos..line_end];
+        if line == b"trailer" {
+            trailer_start = next;
+            break;
+        }
+        let mut parts = line.split(|b| b.is_ascii_whitespace());
+        let first: u32 = parse_slice_uint(parts.next()?)?;
+        let count: u32 = parse_slice_uint(parts.next()?)?;
+        if parts.next().is_some() || count > 1_000_000 {
+            return None;
+        }
+        pos = next;
+        for i in 0..count {
+            let (entry_end, entry_next) = next_line(bytes, pos)?;
+            let entry = &bytes[pos..entry_end];
+            if entry.len() < 18 {
+                return None;
+            }
+            let offset = parse_slice_uint(&entry[0..10])?;
+            let gen: u16 = parse_slice_uint(&entry[11..16])?.try_into().ok()?;
+            entries.push(XrefEntryPos {
+                digit_pos: pos,
+                num: first + i,
+                gen,
+                offset,
+                kind: entry[17],
+            });
+            pos = entry_next;
+        }
+    }
+    // Incremental/linearized files have more xref sections; don't touch them.
+    if contains_subslice(&bytes[trailer_start..sx], b"/Prev") {
+        return None;
+    }
+    let actual = scan_indirect_objects(bytes);
+    let mut votes: HashMap<i64, usize> = HashMap::new();
+    let mut matched = 0usize;
+    for e in &entries {
+        if e.kind != b'n' {
+            continue;
+        }
+        if let Some(&act) = actual.get(&(e.num, e.gen)) {
+            let delta = act as i64 - e.offset as i64;
+            if delta.abs() <= 64 {
+                matched += 1;
+                *votes.entry(delta).or_default() += 1;
+            }
+        }
+    }
+    let (shift, count) = votes.into_iter().max_by_key(|(_, c)| *c)?;
+    if shift == 0 || count == 0 || count * 2 <= matched {
+        return None; // need a strict majority shifted by the same delta
+    }
+    let mut out = bytes.to_vec();
+    for e in &entries {
+        if e.kind != b'n' {
+            continue;
+        }
+        if let Some(&act) = actual.get(&(e.num, e.gen)) {
+            if act as i64 - e.offset as i64 == shift {
+                let text = format!("{act:010}");
+                out[e.digit_pos..e.digit_pos + 10].copy_from_slice(text.as_bytes());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Load a PDF, repairing a uniformly shifted xref table when lopdf fails
+/// or ends up with zero objects (the Microsoft Print to PDF off-by-one).
+fn load_pdf_bytes(bytes: &[u8]) -> Result<LopdfDocument, lopdf::Error> {
+    let try_repair = || -> Option<LopdfDocument> {
+        let repaired = repair_xref_offsets(bytes)?;
+        let doc = LopdfDocument::load_mem(&repaired).ok()?;
+        if doc.objects.is_empty() {
+            None
+        } else {
+            Some(doc)
+        }
+    };
+    match LopdfDocument::load_mem(bytes) {
+        Ok(doc) if !doc.objects.is_empty() => Ok(doc),
+        Ok(doc) => match try_repair() {
+            Some(repaired) => Ok(repaired),
+            None => Ok(doc),
+        },
+        Err(err) => match try_repair() {
+            Some(repaired) => Ok(repaired),
+            None => Err(err),
+        },
+    }
+}
+
+/// Last-resort page count from raw bytes: leaf `/Type /Page` markers, else
+/// the largest `/Count`. Only used when lopdf cannot read the page tree.
+fn scan_page_count(bytes: &[u8]) -> Option<u32> {
+    let mut leaves = 0u32;
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        if &bytes[i..i + 5.min(bytes.len() - i)] == b"/Type" && i + 5 <= bytes.len() {
+            let mut j = i + 5;
+            while j < bytes.len()
+                && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n' | 0x0C | 0)
+            {
+                j += 1;
+            }
+            if bytes.len() >= j + 5 && &bytes[j..j + 5] == b"/Page" {
+                let after_ok = bytes
+                    .get(j + 5)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric());
+                if after_ok {
+                    leaves += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if leaves > 0 {
+        return Some(leaves);
+    }
+    let mut best = 0u32;
+    let mut i = 0usize;
+    while i + 6 <= bytes.len() {
+        if &bytes[i..i + 6] == b"/Count" {
+            if let Some(n) = parse_uint_at(bytes, i + 6).map(|v| v as u32) {
+                if n > best {
+                    best = n;
+                }
+            }
+        }
+        i += 1;
+    }
+    if best > 0 {
+        Some(best)
+    } else {
+        None
+    }
+}
+
 /// Extract display metadata (size, pages, page/image dimensions) at add time.
 /// Bestâ€‘effort: failures yield partial metadata rather than rejecting the file.
 pub fn extract_metadata(path: &Path, format: FileFormat) -> FileMetadata {
@@ -106,13 +374,26 @@ pub fn extract_metadata(path: &Path, format: FileFormat) -> FileMetadata {
     };
     match format {
         FileFormat::Pdf => {
-            if let Ok(doc) = LopdfDocument::load(path) {
-                meta.page_count = Some(doc.get_pages().len() as u32);
-                if let Some(&first_page) = doc.get_pages().values().next() {
-                    if let Some([x1, y1, x2, y2]) = page_box(&doc, first_page) {
-                        meta.page_width_mm = Some((x2 - x1) * 25.4 / 72.0);
-                        meta.page_height_mm = Some((y2 - y1) * 25.4 / 72.0);
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(doc) = load_pdf_bytes(&bytes) {
+                    // Never report Some(0) for a readable file: lopdf's page
+                    // iterator skips pages without /Type (and some producers'
+                    // xref offsets are shifted so lopdf reads no objects),
+                    // so fall back to a structural walk, the declared
+                    // /Count, and finally a raw byte scan.
+                    let count = pdf_page_count_estimate(&doc);
+                    if count > 0 {
+                        meta.page_count = Some(count);
                     }
+                    if let Some(&first_page) = robust_page_ids(&doc).first() {
+                        if let Some([x1, y1, x2, y2]) = page_display_box(&doc, first_page) {
+                            meta.page_width_mm = Some((x2 - x1) * 25.4 / 72.0);
+                            meta.page_height_mm = Some((y2 - y1) * 25.4 / 72.0);
+                        }
+                    }
+                }
+                if meta.page_count.is_none() {
+                    meta.page_count = scan_page_count(&bytes);
                 }
             }
         }
@@ -126,7 +407,7 @@ pub fn extract_metadata(path: &Path, format: FileFormat) -> FileMetadata {
             }
         }
         FileFormat::Docx => {
-            meta.page_count = docx_cached_page_count(path);
+            meta.page_count = docx_cached_page_count(path).filter(|n| *n > 0);
         }
     }
     meta
@@ -156,8 +437,8 @@ fn mb_to_pt(mm: f32) -> f32 {
     mm * 72.0 / 25.4
 }
 
-/// Effective MediaBox (points) of a page, walking up the Pages tree.
-fn page_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
+/// Effective box (points) for `key`, walking up the Pages tree.
+fn effective_box(doc: &LopdfDocument, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
     let mut current = Some(page_id);
     let mut seen = HashSet::new();
     while let Some(id) = current {
@@ -165,8 +446,8 @@ fn page_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
             break;
         }
         let dict = doc.get_dictionary(id).ok()?;
-        if let Ok(media_box) = dict.get(b"MediaBox") {
-            let resolved = doc.dereference(media_box).map(|(_, o)| o).unwrap_or(media_box);
+        if let Ok(value) = dict.get(key) {
+            let resolved = doc.dereference(value).map(|(_, o)| o).unwrap_or(value);
             if let Object::Array(items) = resolved {
                 let nums: Option<Vec<f32>> = items.iter().map(object_to_f32).collect();
                 if let Some(nums) = nums {
@@ -179,6 +460,229 @@ fn page_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
         current = dict.get(b"Parent").and_then(Object::as_reference).ok();
     }
     None
+}
+
+/// Effective MediaBox (points) of a page, walking up the Pages tree.
+fn page_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
+    effective_box(doc, page_id, b"MediaBox")
+}
+
+/// Box that governs what is printed: CropBox when present, else MediaBox.
+fn page_print_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
+    effective_box(doc, page_id, b"CropBox").or_else(|| page_box(doc, page_id))
+}
+
+/// Inherited /Rotate (degrees clockwise), normalised to 0/90/180/270.
+fn page_rotate(doc: &LopdfDocument, page_id: ObjectId) -> i32 {
+    let mut current = Some(page_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(value) = dict.get(b"Rotate") {
+            let resolved = doc.dereference(value).map(|(_, o)| o).unwrap_or(value);
+            if let Object::Integer(v) = resolved {
+                let norm = ((v % 360) + 360) % 360;
+                return match norm {
+                    90 => 90,
+                    180 => 180,
+                    270 => 270,
+                    _ => 0,
+                };
+            }
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    0
+}
+
+/// Display-oriented box: dimensions swapped for 90/270-degree pages.
+fn page_display_box(doc: &LopdfDocument, page_id: ObjectId) -> Option<[f32; 4]> {
+    let [x1, y1, x2, y2] = page_print_box(doc, page_id)?;
+    if matches!(page_rotate(doc, page_id), 90 | 270) {
+        Some([0.0, 0.0, y2 - y1, x2 - x1])
+    } else {
+        Some([x1, y1, x2, y2])
+    }
+}
+
+fn resolve_dict(
+    doc: &LopdfDocument,
+    value: &Object,
+) -> Option<(Option<ObjectId>, Dictionary)> {
+    match value {
+        Object::Reference(id) => doc
+            .get_dictionary(*id)
+            .ok()
+            .map(|d| (Some(*id), d.clone())),
+        Object::Dictionary(dict) => Some((None, dict.clone())),
+        _ => None,
+    }
+}
+
+/// Walk the Pages tree structurally, without requiring /Type entries
+/// (lopdf's iterator skips untyped/inline page nodes, which real-world
+/// producers emit). Returns referenced leaf page ids in document order.
+fn robust_page_ids(doc: &LopdfDocument) -> Vec<ObjectId> {
+    let root = doc
+        .catalog()
+        .and_then(|cat| cat.get(b"Pages"))
+        .ok()
+        .and_then(|pages| resolve_dict(doc, pages));
+    let Some(root) = root else {
+        return doc.get_pages().values().copied().collect();
+    };
+    let mut out: Vec<ObjectId> = Vec::new();
+    let mut leaves = 0usize;
+    let collected = collect_page_leaves(doc, root, &mut out, &mut leaves);
+    if !collected.is_empty() {
+        collected
+    } else {
+        doc.get_pages().values().copied().collect()
+    }
+}
+
+/// Count leaf pages in the Pages tree, including inline page dicts.
+fn robust_leaf_count(doc: &LopdfDocument) -> usize {
+    let root = doc
+        .catalog()
+        .and_then(|cat| cat.get(b"Pages"))
+        .ok()
+        .and_then(|pages| resolve_dict(doc, pages));
+    let Some(root) = root else {
+        return 0;
+    };
+    let mut ignored: Vec<ObjectId> = Vec::new();
+    let mut leaves = 0usize;
+    // Reuse the walk but discard ids; inline leaves still increment count.
+    collect_page_leaves_count_only(doc, root, &mut ignored, &mut leaves);
+    leaves
+}
+
+fn collect_page_leaves(
+    doc: &LopdfDocument,
+    root: (Option<ObjectId>, Dictionary),
+    out: &mut Vec<ObjectId>,
+    leaves: &mut usize,
+) -> Vec<ObjectId> {
+    collect_page_leaves_count_only(doc, root, out, leaves);
+    out.clone()
+}
+
+fn collect_page_leaves_count_only(
+    doc: &LopdfDocument,
+    root: (Option<ObjectId>, Dictionary),
+    out: &mut Vec<ObjectId>,
+    leaves: &mut usize,
+) {
+    // Iterative pre-order walk; push children reversed to keep order.
+    let mut stack: Vec<(Option<ObjectId>, Dictionary)> = vec![root];
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut guard = 0usize;
+    let max_steps = doc.objects.len().saturating_mul(4).max(1024);
+    while let Some((id, dict)) = stack.pop() {
+        guard += 1;
+        if guard > max_steps {
+            break;
+        }
+        if let Some(rid) = id {
+            if !visited.insert(rid) {
+                continue;
+            }
+        }
+        let kids: Option<Vec<Object>> = dict.get(b"Kids").ok().and_then(|v| {
+            let resolved = doc.dereference(v).map(|(_, o)| o).unwrap_or(v);
+            match resolved {
+                Object::Array(items) => Some(items.clone()),
+                _ => None,
+            }
+        });
+        match kids {
+            Some(items) if !items.is_empty() => {
+                let mut resolved: Vec<(Option<ObjectId>, Dictionary)> = Vec::new();
+                for item in &items {
+                    if let Some(pair) = resolve_dict(doc, item) {
+                        resolved.push(pair);
+                    }
+                }
+                for pair in resolved.into_iter().rev() {
+                    stack.push(pair);
+                }
+            }
+            _ => {
+                *leaves += 1;
+                if let Some(pid) = id {
+                    if !out.contains(&pid) {
+                        out.push(pid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Declared total from the root Pages /Count, when readable.
+fn declared_page_count(doc: &LopdfDocument) -> u32 {
+    let Some(root_obj) = doc.catalog().and_then(|cat| cat.get(b"Pages")).ok() else {
+        return 0;
+    };
+    let Some((_, root_dict)) = resolve_dict(doc, root_obj) else {
+        return 0;
+    };
+    let Ok(count_obj) = root_dict.get(b"Count") else {
+        return 0;
+    };
+    let resolved = doc
+        .dereference(count_obj)
+        .map(|(_, o)| o)
+        .unwrap_or(count_obj);
+    match resolved {
+        Object::Integer(n) if *n > 0 => *n as u32,
+        _ => 0,
+    }
+}
+
+/// Best page total we can state honestly (>0); 0 means "unknown".
+fn pdf_page_count_estimate(doc: &LopdfDocument) -> u32 {
+    let leaf_count = robust_leaf_count(doc) as u32;
+    if leaf_count > 0 {
+        return leaf_count;
+    }
+    let lopdf_count = doc.get_pages().len() as u32;
+    if lopdf_count > 0 {
+        return lopdf_count;
+    }
+    declared_page_count(doc)
+}
+
+/// Rotation matrix + display box for baking /Rotate into a Form XObject.
+/// Maps unrotated user space into display space (origin bottom-left).
+fn rotation_matrix(mediabox: [f32; 4], rotate: i32) -> ([f32; 6], [f32; 4]) {
+    let [x0, y0, x1, y1] = mediabox;
+    let w = x1 - x0;
+    let h = y1 - y0;
+    match rotate {
+        90 => ([0.0, -1.0, 1.0, 0.0, -y0, h + x0], [0.0, 0.0, h, w]),
+        180 => ([-1.0, 0.0, 0.0, -1.0, x1, y1], [0.0, 0.0, w, h]),
+        270 => ([0.0, 1.0, -1.0, 0.0, y0 + w, -x0], [0.0, 0.0, h, w]),
+        _ => ([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], mediabox),
+    }
+}
+
+/// Margins differ from the 12.7 mm (36 pt) default on at least one side.
+fn margins_active(style: &PrintStyle) -> bool {
+    let vals = [
+        style.margin_top_mm,
+        style.margin_bottom_mm,
+        style.margin_left_mm,
+        style.margin_right_mm,
+    ];
+    vals.iter()
+        .any(|v| v.is_some_and(|mm| (mb_to_pt(mm) - 36.0).abs() > 0.01))
 }
 
 /// Parse a 2Printerâ€‘style page range (`1,3-5,10-last`, `last1`, descending
@@ -596,19 +1100,34 @@ fn import_page_as_page(
             nd.set("MediaBox", media_box);
         }
     }
+    // CropBox/Rotate are inheritable too; materialise them so the rebuilt
+    // page prints exactly where/how the source page displayed.
+    if !nd.has(b"CropBox") {
+        if let Some(crop_box) = normalized_dict_entry(src, dst, page_id, b"CropBox", &mut memo)? {
+            nd.set("CropBox", crop_box);
+        }
+    }
+    if !nd.has(b"Rotate") {
+        if let Some(rotate) = normalized_dict_entry(src, dst, page_id, b"Rotate", &mut memo)? {
+            nd.set("Rotate", rotate);
+        }
+    }
     dst.set_object(new_id, Object::Dictionary(nd));
     Ok(new_id)
 }
 
-/// Import a source page as a Form XObject; returns (id, mediabox in points).
+/// Import a source page as a Form XObject; returns (id, display box in points).
+/// CropBox governs (falling back to MediaBox) and /Rotate is baked into the
+/// form Matrix, so rotated/cropped pages keep their exact text placement.
 fn import_page_as_form(
     dst: &mut LopdfDocument,
     src: &LopdfDocument,
     page_id: ObjectId,
 ) -> AppResult<(ObjectId, [f32; 4])> {
     let source_path = Path::new("<pdf>");
-    let mediabox = page_box(src, page_id)
+    let mediabox = page_print_box(src, page_id)
         .ok_or_else(|| conv_err_for(source_path, "source page has no MediaBox"))?;
+    let (matrix, display_box) = rotation_matrix(mediabox, page_rotate(src, page_id));
     let mut memo: HashMap<ObjectId, ObjectId> = HashMap::new();
     let resources_id = import_resources(src, dst, page_id, &mut memo)?;
     let content = src
@@ -628,20 +1147,13 @@ fn import_page_as_form(
     );
     dict.set(
         "Matrix",
-        Object::Array(vec![
-            Object::Integer(1),
-            Object::Integer(0),
-            Object::Integer(0),
-            Object::Integer(1),
-            Object::Integer(0),
-            Object::Integer(0),
-        ]),
+        Object::Array(matrix.iter().map(|v| Object::Real(*v)).collect::<Vec<_>>()),
     );
     if let Some(rid) = resources_id {
         dict.set("Resources", rid);
     }
     let form_id = dst.add_object(Stream::new(dict, content));
-    Ok((form_id, mediabox))
+    Ok((form_id, display_box))
 }
 
 fn sheet_size_pt(
@@ -905,6 +1417,120 @@ fn build_overlay_commands(
     (ops, needs_font)
 }
 
+/// Add the overlay font (/Fwm) to a page's effective Resources without ever
+/// discarding the page's own resources: handles referenced, inline, and
+/// inherited (/Parent) Resources, in that order.
+fn insert_wm_font(doc: &mut LopdfDocument, page_id: ObjectId, font_id: ObjectId) {
+    let font_obj = || Object::Reference(font_id);
+    // A) Resources is a reference to a shared/own dict.
+    let res_ref = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Resources").ok())
+        .and_then(|o| o.as_reference().ok());
+    if let Some(rid) = res_ref {
+        let font_ref = doc
+            .get_object(rid)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"Font").ok())
+            .and_then(|o| o.as_reference().ok());
+        if let Some(frid) = font_ref {
+            if let Ok(Object::Dictionary(fdict)) = doc.get_object_mut(frid) {
+                fdict.set("Fwm", font_obj());
+            }
+            return;
+        }
+        if let Ok(Object::Dictionary(rdict)) = doc.get_object_mut(rid) {
+            let mut needs_new_font = false;
+            match rdict.get_mut(b"Font") {
+                Ok(Object::Dictionary(fdict)) => fdict.set("Fwm", font_obj()),
+                Ok(Object::Reference(_)) => {}
+                _ => needs_new_font = true,
+            }
+            if needs_new_font {
+                let mut fdict = Dictionary::new();
+                fdict.set("Fwm", font_obj());
+                rdict.set("Font", Object::Dictionary(fdict));
+            }
+        }
+        return;
+    }
+    // B) Inline Resources dictionary on the page itself.
+    let inline_res = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Resources").ok())
+        .and_then(|o| o.as_dict().ok())
+        .cloned();
+    if let Some(mut res) = inline_res {
+        let font_ref = res
+            .get(b"Font")
+            .ok()
+            .and_then(|o| o.as_reference().ok());
+        if let Some(frid) = font_ref {
+            if let Ok(Object::Dictionary(fdict)) = doc.get_object_mut(frid) {
+                fdict.set("Fwm", font_obj());
+            }
+            return;
+        }
+        let mut needs_new_font = false;
+        match res.get_mut(b"Font") {
+            Ok(Object::Dictionary(fdict)) => fdict.set("Fwm", font_obj()),
+            Ok(Object::Reference(_)) => {}
+            _ => needs_new_font = true,
+        }
+        if needs_new_font {
+            let mut fdict = Dictionary::new();
+            fdict.set("Fwm", font_obj());
+            res.set("Font", Object::Dictionary(fdict));
+        }
+        if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
+            pdict.set("Resources", Object::Dictionary(res));
+        }
+        return;
+    }
+    // C) Inherited Resources: copy the ancestor's entry onto the page, then
+    // retry — the page now has its own Resources (reference or inline).
+    let mut current = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|d| d.get(b"Parent").ok())
+        .and_then(|o| o.as_reference().ok());
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    while let Some(id) = current {
+        if !seen.insert(id) {
+            break;
+        }
+        let parent_res = doc
+            .get_dictionary(id)
+            .ok()
+            .and_then(|d| d.get(b"Resources").ok())
+            .cloned();
+        if let Some(res_obj) = parent_res {
+            if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
+                pdict.set("Resources", res_obj);
+            }
+            insert_wm_font(doc, page_id, font_id);
+            return;
+        }
+        current = doc
+            .get_dictionary(id)
+            .ok()
+            .and_then(|d| d.get(b"Parent").ok())
+            .and_then(|o| o.as_reference().ok());
+    }
+    // D) No resources anywhere (blank sheet): font-only resources are correct.
+    let mut fdict = Dictionary::new();
+    fdict.set("Fwm", font_obj());
+    let mut rdict = Dictionary::new();
+    rdict.set("Font", Object::Dictionary(fdict));
+    let rid = doc.add_object(Object::Dictionary(rdict));
+    if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
+        pdict.set("Resources", Object::Reference(rid));
+    }
+}
+
 fn apply_overlay_to_page(doc: &mut LopdfDocument, page_id: ObjectId, overlay: &str, add_font: bool) {
     if overlay.is_empty() {
         return;
@@ -934,42 +1560,17 @@ fn apply_overlay_to_page(doc: &mut LopdfDocument, page_id: ObjectId, overlay: &s
     match existing_contents {
         Some(Object::Reference(id)) => new_contents.push(Object::Reference(id)),
         Some(Object::Array(arr)) => new_contents.extend(arr),
+        Some(Object::Stream(stream)) => {
+            let sid = doc.add_object(Object::Stream(stream));
+            new_contents.push(Object::Reference(sid));
+        }
         _ => {}
     }
     new_contents.push(Object::Reference(wrap_end_id));
     new_contents.push(Object::Reference(overlay_stream_id));
 
     if let Some(fid) = font_id {
-        let res_ref = doc
-            .get_dictionary(page_id)
-            .ok()
-            .and_then(|d| d.get(b"Resources").ok())
-            .and_then(|o| o.as_reference().ok());
-        if let Some(rid) = res_ref {
-            if let Ok(Object::Dictionary(res_dict)) = doc.get_object_mut(rid) {
-                let font_ref = res_dict.get(b"Font").ok().and_then(|o| o.as_reference().ok());
-                if let Some(frid) = font_ref {
-                    if let Ok(Object::Dictionary(fdict)) = doc.get_object_mut(frid) {
-                        fdict.set("Fwm", fid);
-                    }
-                } else if let Ok(Object::Dictionary(fdict)) = res_dict.get_mut(b"Font") {
-                    fdict.set("Fwm", fid);
-                } else {
-                    let mut fdict = Dictionary::new();
-                    fdict.set("Fwm", fid);
-                    res_dict.set("Font", fdict);
-                }
-            }
-        } else {
-            let mut fdict = Dictionary::new();
-            fdict.set("Fwm", fid);
-            let mut res_dict = Dictionary::new();
-            res_dict.set("Font", fdict);
-            let rid = doc.add_object(res_dict);
-            if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
-                pdict.set("Resources", rid);
-            }
-        }
+        insert_wm_font(doc, page_id, fid);
     }
 
     if let Ok(Object::Dictionary(pdict)) = doc.get_object_mut(page_id) {
@@ -990,13 +1591,45 @@ fn transform_pdf(
         path: original_input.display().to_string(),
         reason,
     };
-    let src = LopdfDocument::load(normalized)
+    let normalized_bytes = std::fs::read(normalized).map_err(|e| {
+        fail(format!(
+            "could not read normalised PDF for page transforms: {e}"
+        ))
+    })?;
+    let src = load_pdf_bytes(&normalized_bytes)
         .map_err(|e| fail(format!("could not read normalised PDF for page transforms: {e}")))?;
-    let pages_map = src.get_pages();
-    let total = pages_map.len() as u32;
+    // Structural page list (lopdf's iterator skips untyped/inline nodes).
+    let robust_ids = robust_page_ids(&src);
+    let declared = declared_page_count(&src);
+    let total = robust_ids.len() as u32;
     if total == 0 {
-        return Err(fail("document has no pages".to_string()));
+        let leaf_count = robust_leaf_count(&src);
+        return Err(fail(if leaf_count > 0 {
+            "document contains inline page definitions that cannot be rebuilt safely; \
+             print this file without layout transforms, or re-save it from your PDF app"
+                .to_string()
+        } else if declared > 0 {
+            format!(
+                "could not read the page list (document declares {declared} pages); \
+                 layout transforms cannot be applied safely — print this file without \
+                 booklet/N-up/range/watermark transforms, or re-save it from your PDF app"
+            )
+        } else {
+            "document has no pages".to_string()
+        }));
     }
+    if (robust_leaf_count(&src) as u32) > total {
+        return Err(fail(
+            "document contains inline page definitions that cannot be rebuilt safely; \
+             print this file without layout transforms, or re-save it from your PDF app"
+                .to_string(),
+        ));
+    }
+    let pages_map: std::collections::BTreeMap<u32, ObjectId> = robust_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| ((i + 1) as u32, *id))
+        .collect();
     let selected_numbers = select_pages(
         &style.page_range,
         style.odd_even,
@@ -1017,7 +1650,9 @@ fn transform_pdf(
         }
     }
 
-    let first_box = selected_ids.first().and_then(|id| page_box(&src, *id));
+    let first_box = selected_ids
+        .first()
+        .and_then(|id| page_display_box(&src, *id));
     let (mut out_doc, out_pages_id) = new_lopdf_doc();
     let mut count = 0u32;
     let mut content_page_ids: Vec<ObjectId> = Vec::new();
@@ -1050,7 +1685,7 @@ fn transform_pdf(
     }
 
     match style.layout {
-        LayoutMode::Normal => {
+        LayoutMode::Normal if !margins_active(style) => {
             for page_id in &selected_ids {
                 let imported = import_page_as_page(&mut out_doc, &src, *page_id, out_pages_id)
                     .map_err(|e| fail(format!("{e}")))?;
@@ -1058,14 +1693,18 @@ fn transform_pdf(
                 content_page_ids.push(imported);
             }
         }
-        LayoutMode::NUp | LayoutMode::Booklet => {
+        // N-up/booklet sheets — also used for Normal layout with explicit
+        // non-default margins, as a 1x1 sheet inset (single source page).
+        _ => {
             let (cols, rows) = if style.layout == LayoutMode::Booklet {
                 (2u32, 1u32)
+            } else if style.layout == LayoutMode::Normal {
+                (1u32, 1u32)
             } else {
                 (style.layout_cols.max(1), style.layout_rows.max(1))
             };
             let (mut sheet_w, mut sheet_h) = sheet_size_pt(style, page_size, first_box);
-            if sheet_w < sheet_h {
+            if style.layout != LayoutMode::Normal && sheet_w < sheet_h {
                 std::mem::swap(&mut sheet_w, &mut sheet_h); // landscape sheets
             }
             // Ordered (left,right) slot pairs per sheet.
@@ -1211,7 +1850,7 @@ fn transform_pdf(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         for (i, &pid) in content_page_ids.iter().enumerate() {
-            let (pw, ph) = page_box(&out_doc, pid)
+            let (pw, ph) = page_print_box(&out_doc, pid)
                 .map(|b| (b[2] - b[0], b[3] - b[1]))
                 .unwrap_or_else(|| sheet_size_pt(style, page_size, first_box));
             let page_number_slots = if style.layout == LayoutMode::Booklet {
@@ -2021,5 +2660,238 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pdf_page_count(&out), 5); // cover + 4 pages
+    }
+
+    #[test]
+    fn metadata_counts_pages_without_type_entries() {
+        // Regression: lopdf's page iterator skips pages lacking /Type, which
+        // used to surface as "PDF · 0 pp" + "document has no pages".
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 3);
+        let mut doc = LopdfDocument::load(&pdf).unwrap();
+        for id in doc.get_pages().values().copied().collect::<Vec<_>>() {
+            if let Ok(Object::Dictionary(dict)) = doc.get_object_mut(id) {
+                let _ = dict.remove(b"Type");
+            }
+        }
+        let untyped = dir.path().join("untyped.pdf");
+        doc.save(&untyped).unwrap();
+        assert_eq!(LopdfDocument::load(&untyped).unwrap().get_pages().len(), 0);
+        let meta = extract_metadata(&untyped, FileFormat::Pdf);
+        assert_eq!(meta.page_count, Some(3));
+    }
+
+    #[tokio::test]
+    async fn transform_works_for_untyped_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 3);
+        let mut doc = LopdfDocument::load(&pdf).unwrap();
+        for id in doc.get_pages().values().copied().collect::<Vec<_>>() {
+            if let Ok(Object::Dictionary(dict)) = doc.get_object_mut(id) {
+                let _ = dict.remove(b"Type");
+            }
+        }
+        let untyped = dir.path().join("untyped2.pdf");
+        doc.save(&untyped).unwrap();
+        let style = PrintStyle {
+            page_range: "2".to_string(),
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&untyped, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        assert_eq!(pdf_page_count(&out), 1);
+    }
+
+    #[test]
+    fn rotated_and_cropped_page_form_bakes_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 1);
+        let mut doc = LopdfDocument::load(&pdf).unwrap();
+        let first = *doc.get_pages().values().next().unwrap();
+        if let Ok(Object::Dictionary(dict)) = doc.get_object_mut(first) {
+            dict.set("Rotate", Object::Integer(90));
+        }
+        let rotated = dir.path().join("rotated.pdf");
+        doc.save(&rotated).unwrap();
+
+        let src = LopdfDocument::load(&rotated).unwrap();
+        let mut dst = new_lopdf_doc().0;
+        let (form_id, display) = import_page_as_form(&mut dst, &src, first).unwrap();
+        assert!(
+            display[2] > display[3],
+            "rotated A4 should display landscape, got {display:?}"
+        );
+        let stream = dst.get_object(form_id).unwrap().as_stream().unwrap();
+        let matrix = stream.dict.get(b"Matrix").unwrap();
+        let Object::Array(items) = matrix else {
+            panic!("Matrix should be an array");
+        };
+        let nums: Vec<f32> = items.iter().map(object_to_f32_ref).collect();
+        assert_eq!(nums[0], 0.0);
+        assert_eq!(nums[1], -1.0);
+        assert_eq!(nums[2], 1.0);
+    }
+
+    fn object_to_f32_ref(object: &Object) -> f32 {
+        object_to_f32(object).unwrap_or(f32::NAN)
+    }
+
+    #[tokio::test]
+    async fn normal_layout_with_explicit_margins_insets_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 2);
+        let style = PrintStyle {
+            margin_top_mm: Some(25.4),
+            margin_bottom_mm: Some(25.4),
+            margin_left_mm: Some(25.4),
+            margin_right_mm: Some(25.4),
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&pdf, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        assert_eq!(pdf_page_count(&out), 2);
+        let doc = LopdfDocument::load(&out).unwrap();
+        let first = *doc.get_pages().values().next().unwrap();
+        let content_bytes = doc.get_page_content(first).unwrap();
+        let content = String::from_utf8_lossy(&content_bytes);
+        assert!(content.contains("/Fx1 Do"), "expected placed form, got: {content}");
+        // 1-inch margins on A4: scale ≈ (595.28 − 144) / 595.28 ≈ 0.7581.
+        assert!(content.contains("0.7581"), "expected inset scale, got: {content}");
+    }
+
+    #[tokio::test]
+    async fn overlay_preserves_text_with_inline_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut doc, pages_id) = new_lopdf_doc();
+        let mut count = 0u32;
+        let mut font = Dictionary::new();
+        font.set("Type", "Font");
+        font.set("Subtype", "Type1");
+        font.set("BaseFont", "Helvetica");
+        font.set("Encoding", "WinAnsiEncoding");
+        let font_id = doc.add_object(font);
+        let mut font_map = Dictionary::new();
+        font_map.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(font_map));
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 20 Tf 72 700 Td (HelloExactText) Tj ET".to_vec(),
+        ));
+        let mut page = Dictionary::new();
+        page.set("Type", "Page");
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(595.28),
+                Object::Real(841.89),
+            ]),
+        );
+        let page_id = doc.add_object(page);
+        append_page(&mut doc, pages_id, page_id, &mut count);
+        let src_path = dir.path().join("inline-resources.pdf");
+        doc.save(&src_path).unwrap();
+
+        let style = PrintStyle {
+            watermark_text: "DRAFT".to_string(),
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&src_path, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        let out_doc = LopdfDocument::load(&out).unwrap();
+        let text = out_doc.extract_text(&[1]).unwrap_or_default();
+        assert!(
+            text.contains("HelloExactText"),
+            "original text lost in transform: {text:?}"
+        );
+        assert!(text.contains("DRAFT"), "watermark missing: {text:?}");
+    }
+
+    #[test]
+    fn shifted_xref_offsets_are_repaired() {
+        // Microsoft Print to PDF writes xref offsets one byte low, so lopdf
+        // reads the trailer but zero objects ("0 pp" / "has no pages").
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 3);
+        let mut bytes = std::fs::read(&pdf).unwrap();
+        let sx = rfind_subslice(&bytes, b"startxref").unwrap();
+        let xref_start = parse_uint_at(&bytes, sx + b"startxref".len()).unwrap();
+        assert_eq!(&bytes[xref_start..xref_start + 4], b"xref");
+        let (_, mut pos) = next_line(&bytes, xref_start).unwrap();
+        let (hdr_end, next) = next_line(&bytes, pos).unwrap();
+        let mut parts = bytes[pos..hdr_end].split(|b| b.is_ascii_whitespace());
+        let _first = parse_slice_uint(parts.next().unwrap()).unwrap();
+        let count = parse_slice_uint(parts.next().unwrap()).unwrap();
+        pos = next;
+        for _ in 0..count {
+            let (entry_end, entry_next) = next_line(&bytes, pos).unwrap();
+            let entry = bytes[pos..entry_end].to_vec();
+            if entry.len() >= 18 && entry[17] == b'n' {
+                let off = parse_slice_uint(&entry[0..10]).unwrap();
+                let text = format!("{:010}", off - 1);
+                bytes[pos..pos + 10].copy_from_slice(text.as_bytes());
+            }
+            pos = entry_next;
+        }
+        let broken = dir.path().join("shifted.pdf");
+        std::fs::write(&broken, &bytes).unwrap();
+        assert!(
+            LopdfDocument::load(&broken)
+                .map(|d| d.objects.is_empty())
+                .unwrap_or(true),
+            "fixture must defeat plain lopdf loading"
+        );
+        assert!(
+            load_pdf_bytes(&bytes)
+                .map(|d| !d.objects.is_empty())
+                .unwrap_or(false),
+            "repaired load must recover the objects"
+        );
+        assert_eq!(scan_page_count(&bytes), Some(3));
+        let meta = extract_metadata(&broken, FileFormat::Pdf);
+        assert_eq!(meta.page_count, Some(3));
+    }
+
+    #[tokio::test]
+    async fn transform_works_for_shifted_xref() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = text_pdf_with_pages(dir.path(), 3);
+        let mut bytes = std::fs::read(&pdf).unwrap();
+        let sx = rfind_subslice(&bytes, b"startxref").unwrap();
+        let xref_start = parse_uint_at(&bytes, sx + b"startxref".len()).unwrap();
+        let (_, mut pos) = next_line(&bytes, xref_start).unwrap();
+        let (hdr_end, next) = next_line(&bytes, pos).unwrap();
+        let mut parts = bytes[pos..hdr_end].split(|b| b.is_ascii_whitespace());
+        let _first = parse_slice_uint(parts.next().unwrap()).unwrap();
+        let count = parse_slice_uint(parts.next().unwrap()).unwrap();
+        pos = next;
+        for _ in 0..count {
+            let (entry_end, entry_next) = next_line(&bytes, pos).unwrap();
+            let entry = bytes[pos..entry_end].to_vec();
+            if entry.len() >= 18 && entry[17] == b'n' {
+                let off = parse_slice_uint(&entry[0..10]).unwrap();
+                let text = format!("{:010}", off - 1);
+                bytes[pos..pos + 10].copy_from_slice(text.as_bytes());
+            }
+            pos = entry_next;
+        }
+        let broken = dir.path().join("shifted2.pdf");
+        std::fs::write(&broken, &bytes).unwrap();
+        let style = PrintStyle {
+            layout: LayoutMode::Booklet,
+            ..Default::default()
+        };
+        let out = convert_to_pdf(&broken, dir.path(), 0, PageSize::A4, &style)
+            .await
+            .unwrap();
+        assert_eq!(pdf_page_count(&out), 2); // 3 pages -> padded booklet = 2 sides
     }
 }

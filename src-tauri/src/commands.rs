@@ -8,8 +8,8 @@ use tokio::sync::mpsc;
 use crate::engine::BatchEngine;
 use crate::models::{
     AddResult, AppSettings, BatchPhase, BatchState, ControlCommand, FileFormat, JobStatus,
-    MultiPrinterMode, PageSize, PostProcessingSettings, PrintJob, PrintStyle, ProfileData,
-    ProfileSummary, ProfilesStore, ProgressEvent, StartConfig, TimingConfig,
+    MultiPrinterMode, PageSize, PortableProfile, PostProcessingSettings, PrintJob, PrintStyle,
+    ProfileData, ProfileSummary, ProfilesStore, ProgressEvent, StartConfig, TimingConfig,
 };
 use crate::printer::PlatformBackend;
 use crate::profiles;
@@ -743,6 +743,112 @@ pub fn load_profile(path: String) -> Result<AppSettings, String> {
         .map_err(|e| format!("invalid settings profile {path}: {e}"))
 }
 
+/// Export the active profile's (possibly unsaved dialog) settings as a
+/// shareable package to a user-chosen path. This is the *only* profile
+/// flow that opens a file dialog; internal profiles auto-save in the app
+/// profiles folder.
+#[tauri::command]
+pub fn export_portable_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+    settings: AppSettings,
+    path: String,
+) -> Result<(), String> {
+    let (name, printer) = {
+        let guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let entry = guard
+            .iter()
+            .find(|p| p.data.id == profile_id)
+            .ok_or_else(|| "profile not found".to_string())?;
+        (entry.data.name.clone(), entry.data.printer.clone())
+    };
+    let portable = PortableProfile::from_settings(name, printer, &settings);
+    let text = serde_json::to_string_pretty(&portable)
+        .map_err(|e| format!("could not serialise profile: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("could not write profile {path}: {e}"))
+}
+
+fn unique_import_name(existing: &[String], wanted: &str) -> String {
+    let base = if wanted.trim().is_empty() {
+        "Imported profile"
+    } else {
+        wanted.trim()
+    };
+    if !existing.iter().any(|n| n == base) {
+        return base.to_string();
+    }
+    let mut i = 2u32;
+    loop {
+        let candidate = format!("{base} ({i})");
+        if !existing.iter().any(|n| &candidate == n) {
+            return candidate;
+        }
+        i += 1;
+    }
+}
+
+/// Import a portable profile package (or a legacy settings/workspace file)
+/// from a user-chosen path, creating a new internal profile in the app
+/// profiles folder and making it active.
+#[tauri::command]
+pub fn import_portable_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ProfilesOverview, String> {
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read profile {path}: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid profile file {path}: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| format!("invalid profile file {path}: expected a JSON object"))?;
+
+    let mut data: ProfileData = if obj.get("kind").and_then(|k| k.as_str())
+        == Some(PortableProfile::KIND)
+    {
+        let portable: PortableProfile = serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid portable profile {path}: {e}"))?;
+        portable.into_profile(unique_profile_id(), 0)
+    } else if obj.contains_key("jobs") {
+        // Legacy full-workspace export: keep settings, drop the other
+        // machine's file paths/queue entirely.
+        let mut legacy: ProfileData = serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid workspace profile {path}: {e}"))?;
+        legacy.jobs.clear();
+        legacy.id = unique_profile_id();
+        legacy.priority_order = 0;
+        legacy
+    } else {
+        // Legacy settings-only export (save_profile).
+        let settings: AppSettings = serde_json::from_value(value.clone())
+            .map_err(|e| format!("invalid settings profile {path}: {e}"))?;
+        let stem = Path::new(&path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Imported profile".to_string());
+        PortableProfile::from_settings(stem, None, &settings)
+            .into_profile(unique_profile_id(), 0)
+    };
+
+    let new_id = data.id.clone();
+    {
+        let mut guard = state.profiles.lock().expect("profiles mutex poisoned");
+        let existing: Vec<String> = guard.iter().map(|p| p.data.name.clone()).collect();
+        data.name = unique_import_name(&existing, &data.name);
+        // Name changed after entry creation? id is what matters; keep order.
+        data.priority_order = guard.len();
+        guard.push(ProfileEntry::from_data(data));
+    }
+    *state
+        .active_profile_id
+        .lock()
+        .expect("active profile mutex poisoned") = new_id;
+    state.persist(&app);
+    Ok(state.overview())
+}
+
 fn launch_profile_engine(
     app: AppHandle,
     profiles_arc: Arc<Mutex<Vec<ProfileEntry>>>,
@@ -988,6 +1094,9 @@ pub fn sort_jobs(
             }
         };
         let cmp_jobs = |a: &PrintJob, b: &PrintJob| {
+            // Pages sort with unknown counts last in *both* directions, so
+            // that arm bakes its ordering and skips the outer reverse.
+            let mut pages_special = false;
             let ord = match by.as_str() {
                 "filename" => a
                     .file_name
@@ -998,12 +1107,23 @@ pub fn sort_jobs(
                     .as_str()
                     .cmp(b.format.as_str())
                     .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
-                "pages" => a
-                    .metadata
-                    .page_count
-                    .unwrap_or(0)
-                    .cmp(&b.metadata.page_count.unwrap_or(0))
-                    .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                "pages" => match (a.metadata.page_count, b.metadata.page_count) {
+                    (Some(x), Some(y)) => x
+                        .cmp(&y)
+                        .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+                    (Some(_), None) => {
+                        pages_special = true;
+                        std::cmp::Ordering::Less
+                    }
+                    (None, Some(_)) => {
+                        pages_special = true;
+                        std::cmp::Ordering::Greater
+                    }
+                    (None, None) => {
+                        pages_special = true;
+                        a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())
+                    }
+                },
                 "size" => a
                     .metadata
                     .file_size_bytes
@@ -1026,7 +1146,11 @@ pub fn sort_jobs(
                     .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
                 _ => std::cmp::Ordering::Equal,
             };
-            if ascending { ord } else { ord.reverse() }
+            if pages_special || ascending {
+                ord
+            } else {
+                ord.reverse()
+            }
         };
         if paused {
             let queued_indices: Vec<usize> = guard
@@ -1681,5 +1805,35 @@ mod tests {
         let selected: HashSet<usize> = [0, 2].into_iter().collect();
         let order = reorder_indexes(5, &selected, false).unwrap();
         assert_eq!(order, vec![1, 3, 0, 2, 4]);
+    }
+
+    #[test]
+    fn portable_profile_round_trips_without_queue() {
+        let mut settings = AppSettings::default();
+        settings.timing.post_job_delay_secs = 7;
+        settings.default_style.copies = Some(3);
+        let portable = PortableProfile::from_settings(
+            "Invoices".to_string(),
+            Some("OfficeJet".to_string()),
+            &settings,
+        );
+        let text = serde_json::to_string_pretty(&portable).unwrap();
+        assert!(text.contains(PortableProfile::KIND));
+        assert!(!text.contains("source_path"), "queue paths must never export");
+        let back: PortableProfile = serde_json::from_str(&text).unwrap();
+        let profile = back.into_profile("new-id".to_string(), 0);
+        assert_eq!(profile.name, "Invoices");
+        assert_eq!(profile.printer.as_deref(), Some("OfficeJet"));
+        assert_eq!(profile.timing.post_job_delay_secs, 7);
+        assert_eq!(profile.default_style.copies, Some(3));
+        assert!(profile.jobs.is_empty());
+    }
+
+    #[test]
+    fn import_names_are_made_unique() {
+        let existing = vec!["Invoices".to_string(), "Invoices (2)".to_string()];
+        assert_eq!(unique_import_name(&existing, "Invoices"), "Invoices (3)");
+        assert_eq!(unique_import_name(&existing, "Other"), "Other");
+        assert_eq!(unique_import_name(&existing, "  "), "Imported profile");
     }
 }

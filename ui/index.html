@@ -42,15 +42,13 @@
     <div id="profileBar" class="profile-bar">
       <div class="row-inline wrap profile-left">
         <div id="profileTabs" class="profile-tabs" role="tablist" aria-label="Print profiles"></div>
-        <input id="profileSearch" type="search" class="profile-search" placeholder="Search profiles…" aria-label="Search profiles" />
       </div>
       <div class="profile-actions">
         <button id="newProfileBtn" type="button" class="small">+ New Profile</button>
+        <button id="viewSavedProfilesBtn" type="button" class="small">View saved profiles…</button>
         <button id="copySettingsBtn" type="button" class="small">Copy settings…</button>
         <button id="renameProfileBtn" type="button" class="small">Rename</button>
         <button id="deleteProfileBtn" type="button" class="small danger-ghost">Delete</button>
-        <button id="saveWorkspaceBtn" type="button" class="small">Save Profile…</button>
-        <button id="openWorkspaceBtn" type="button" class="small">Open Profile…</button>
         <button id="orchestrateBtn" type="button" class="small primary">Run All Profiles…</button>
       </div>
     </div>
@@ -98,6 +96,10 @@
           </select>
           <button id="bulkStatusBtn" type="button" title="Change the status of the selected files (paused or idle)">Set status</button>
         </span>
+        <span class="row-inline">
+          <input id="bulkCopiesInput" type="number" min="1" step="1" value="1" class="bulk-copies" aria-label="Copies for selected files" />
+          <button id="bulkCopiesBtn" type="button" title="Set this many copies on every selected file">Set copies</button>
+        </span>
         <button id="bulkMoveUpBtn" type="button">Move up</button>
         <button id="bulkMoveDownBtn" type="button">Move down</button>
         <button id="bulkRemoveBtn" type="button" class="danger-ghost">Remove selected</button>
@@ -105,19 +107,23 @@
       </div>
 
       <section class="queue-wrap">
-        <div class="sort-bar">
-          <span class="sort-label">Sort queue:</span>
-          <button type="button" class="small sort-btn" data-sort="filename">Filename</button>
-          <button type="button" class="small sort-btn" data-sort="format">Format</button>
-          <button type="button" class="small sort-btn" data-sort="pages">Pages</button>
-          <button type="button" class="small sort-btn" data-sort="size">Size</button>
-          <button type="button" class="small sort-btn" data-sort="copies">Copies</button>
-          <button type="button" class="small sort-btn" data-sort="status">Status</button>
+        <div class="queue-head">
+          <h2 class="queue-title">List of files</h2>
+          <div class="sort-bar">
+            <span class="sort-label">Sort queue:</span>
+            <button type="button" class="small sort-btn" data-sort="filename">Filename</button>
+            <button type="button" class="small sort-btn" data-sort="format">Format</button>
+            <button type="button" class="small sort-btn" data-sort="pages">Pages</button>
+            <button type="button" class="small sort-btn" data-sort="size">Size</button>
+            <button type="button" class="small sort-btn" data-sort="copies">Copies</button>
+            <button type="button" class="small sort-btn" data-sort="status">Status</button>
+          </div>
         </div>
+        <div class="queue-scroll">
         <table class="queue">
           <thead>
             <tr>
-              <th class="col-select"><span class="sr-only">Select</span></th>
+              <th class="col-select">Select</th>
               <th class="col-order">#</th>
               <th><button type="button" class="sort-header" data-sort="filename">Filename <span class="sort-ind"></span></button></th>
               <th class="col-format"><button type="button" class="sort-header" data-sort="format">Format / Pages <span class="sort-ind"></span></button></th>
@@ -131,6 +137,7 @@
           <tbody id="queueBody"></tbody>
         </table>
         <p id="queueEmpty" class="queue-empty">Queue is empty — add files to get started. Tip: click a row, Ctrl+click to add, Shift+click for a range, Ctrl+A to select all, Ctrl+↑/↓ to step through rows. Drag column borders to resize; click a column header to fit it.</p>
+        </div>
       </section>
     </main>
 
@@ -178,14 +185,25 @@
         </div>
 
         <div class="settings-categories">
-          <details class="settings-card" open>
-            <summary><span class="settings-card-icon">⏱</span><span>Timing & pacing</span></summary>
+          <details class="settings-card" name="settings-category" open>
+            <summary><span class="settings-card-icon icon-blue">🖨</span><span>Print defaults</span><span class="settings-card-sub">Copies, paper, sides, scaling, pages &amp; layout</span></summary>
             <div class="settings-card-body">
-              <p class="muted-note">Interval delays add a cooldown after each file for every complete block of N pages or N copies.</p>
+              <div id="settingsStyleContainer"></div>
+            </div>
+          </details>
+
+          <details class="settings-card" name="settings-category">
+            <summary><span class="settings-card-icon icon-amber">⏱</span><span>Timing &amp; pacing</span><span class="settings-card-sub">Delays between jobs and interval cooldowns</span></summary>
+            <div class="settings-card-body">
+              <h3 class="settings-subhead">Between jobs</h3>
               <div class="form-grid">
                 <label class="field"><span>Post-job delay (s)</span><input id="setDelay" type="number" min="0" step="1" /></label>
                 <label class="field"><span>Spooler poll interval (ms)</span><input id="setPoll" type="number" min="100" step="100" /></label>
                 <label class="field"><span>Job timeout (s)</span><input id="setTimeout" type="number" min="30" step="30" /></label>
+              </div>
+              <h3 class="settings-subhead">Interval cooldowns</h3>
+              <p class="muted-note">Interval delays add a cooldown after each file for every complete block of N pages or N copies.</p>
+              <div class="form-grid">
                 <label class="field"><span>Delay every N pages (pages / seconds)</span>
                   <span class="row-inline">
                     <input id="setPagesEvery" type="number" min="1" step="1" placeholder="e.g. 20" aria-label="Delay every N pages" />
@@ -198,6 +216,9 @@
                     <input id="setCopiesDelay" type="number" min="0" step="1" placeholder="e.g. 40" aria-label="Seconds to wait per N copies" />
                   </span>
                 </label>
+              </div>
+              <h3 class="settings-subhead">Behaviour</h3>
+              <div class="form-grid">
                 <label class="field checkbox inline"><input id="setContinue" type="checkbox" /><span>Continue on error</span></label>
                 <label class="field checkbox inline"><input id="setRecursive" type="checkbox" /><span>Include subfolders when adding folders</span></label>
                 <label class="field checkbox inline"><input id="setReport" type="checkbox" /><span>Print a report page at the end of a successful batch</span></label>
@@ -206,16 +227,10 @@
             </div>
           </details>
 
-          <details class="settings-card" open>
-            <summary><span class="settings-card-icon">🖨</span><span>Default print style</span></summary>
+          <details class="settings-card" name="settings-category">
+            <summary><span class="settings-card-icon icon-green">📁</span><span>After printing</span><span class="settings-card-sub">Copy, move or delete files when a job finishes</span></summary>
             <div class="settings-card-body">
-              <div id="settingsStyleContainer"></div>
-            </div>
-          </details>
-
-          <details class="settings-card" open>
-            <summary><span class="settings-card-icon">📁</span><span>After printing</span></summary>
-            <div class="settings-card-body">
+              <h3 class="settings-subhead">On success / on failure</h3>
               <div class="form-grid">
                 <label class="field"><span>On success</span>
                   <select id="setPostSuccess">
@@ -233,6 +248,9 @@
                     <option value="delete">Delete file</option>
                   </select>
                 </label>
+              </div>
+              <h3 class="settings-subhead">Copy / move destination</h3>
+              <div class="form-grid">
                 <label class="field grow"><span>Target folder (copy/move)</span>
                   <span class="row-inline">
                     <input id="setPostTarget" type="text" placeholder="No folder chosen" />
@@ -244,10 +262,24 @@
             </div>
           </details>
 
-          <details class="settings-card" open>
-            <summary><span class="settings-card-icon">⚙</span><span>Profiles & updates</span></summary>
+          <details class="settings-card" name="settings-category">
+            <summary><span class="settings-card-icon icon-violet">🔗</span><span>Profiles &amp; sharing</span><span class="settings-card-sub">Saved profiles and export/import for other users</span></summary>
             <div class="settings-card-body">
+              <h3 class="settings-subhead">Saved profiles on this device</h3>
+              <p class="muted-note">Profiles save automatically in the app profiles folder below — use <strong>View saved profiles…</strong> on the main screen to open, rename or delete them. No save dialog is needed.</p>
               <p class="muted-note" id="profilesLocationNote"></p>
+              <h3 class="settings-subhead">Share a profile with another user</h3>
+              <p class="muted-note">Export writes a portable profile file to a folder you choose. Import opens such a file and saves it as a new profile above. These two buttons are the only profile actions that use a file dialog.</p>
+              <div class="row-inline wrap">
+                <button id="settingsExportBtn" type="button">Export profile…</button>
+                <button id="settingsImportBtn" type="button">Import profile…</button>
+              </div>
+            </div>
+          </details>
+
+          <details class="settings-card" name="settings-category">
+            <summary><span class="settings-card-icon icon-rose">⚙</span><span>App &amp; updates</span><span class="settings-card-sub">Update checks and app version</span></summary>
+            <div class="settings-card-body">
               <div class="form-grid">
                 <label class="field checkbox inline"><input id="setCheckUpdates" type="checkbox" /><span>Check for updates on startup</span></label>
               </div>
@@ -261,8 +293,6 @@
 
         <div class="modal-actions spread">
           <span class="row-inline">
-            <button id="settingsExportBtn" type="button">Export profile…</button>
-            <button id="settingsImportBtn" type="button">Import profile…</button>
             <button id="settingsResetBtn" type="button" class="danger-ghost">Reset defaults</button>
           </span>
           <span class="row-inline">
@@ -345,6 +375,26 @@
         <div class="modal-actions">
           <button id="copySettingsCancel" type="button">Cancel</button>
           <button id="copySettingsApply" type="button" class="primary">Copy settings</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- View saved profiles (internal profiles in the app profiles folder) -->
+    <div id="savedProfilesModal" class="modal-backdrop" hidden>
+      <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="savedProfilesModalTitle">
+        <div class="modal-head">
+          <h2 id="savedProfilesModalTitle">Saved profiles</h2>
+          <button id="savedProfilesClose" type="button" class="small" aria-label="Close">✕</button>
+        </div>
+        <p class="muted-note">These profiles live in the app profiles folder on this device and save automatically. Open one to print with its settings and queue.</p>
+        <label class="field grow saved-search">
+          <span>Search saved profiles</span>
+          <input id="savedProfileSearch" type="search" placeholder="Type part of a profile name or printer…" aria-label="Search saved profiles" />
+        </label>
+        <div id="savedProfilesList" class="saved-profiles-list"></div>
+        <p class="muted-note" id="savedProfilesLocation"></p>
+        <div class="modal-actions">
+          <button id="savedProfilesDone" type="button" class="primary">Done</button>
         </div>
       </div>
     </div>

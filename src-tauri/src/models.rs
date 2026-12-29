@@ -671,6 +671,65 @@ impl Default for AppSettings {
     }
 }
 
+/// Shareable profile package written by Settings → Export profile and read
+/// back by Settings → Import profile. Deliberately contains settings only —
+/// no file queue/paths — so another user can import it and print their own
+/// files with the same settings. Internal saved profiles never use this
+/// format; they live in the app profiles folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortableProfile {
+    pub version: u32,
+    pub kind: String,
+    pub name: String,
+    pub printer: Option<String>,
+    pub timing: TimingConfig,
+    pub default_style: PrintStyle,
+    #[serde(default)]
+    pub recursive_folders: bool,
+    #[serde(default)]
+    pub report_page: bool,
+    #[serde(default)]
+    pub remove_printed_items: bool,
+    #[serde(default)]
+    pub post_processing: PostProcessingSettings,
+}
+
+impl PortableProfile {
+    pub const KIND: &'static str = "kofiprint-profile";
+
+    pub fn from_settings(name: String, printer: Option<String>, settings: &AppSettings) -> Self {
+        Self {
+            version: 1,
+            kind: Self::KIND.to_string(),
+            name,
+            printer: printer.or_else(|| settings.last_printer.clone()),
+            timing: settings.timing.clone(),
+            default_style: settings.default_style.clone(),
+            recursive_folders: settings.recursive_folders,
+            report_page: settings.report_page,
+            remove_printed_items: settings.remove_printed_items,
+            post_processing: settings.post_processing.clone(),
+        }
+    }
+
+    /// Materialise as an internal profile with an empty queue.
+    pub fn into_profile(self, id: String, priority_order: usize) -> ProfileData {
+        ProfileData {
+            id,
+            name: self.name,
+            printer: self.printer,
+            timing: self.timing,
+            default_style: self.default_style,
+            recursive_folders: self.recursive_folders,
+            report_page: self.report_page,
+            remove_printed_items: self.remove_printed_items,
+            post_processing: self.post_processing,
+            jobs: Vec::new(),
+            priority_order,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrintJob {
     pub id: String,

@@ -65,6 +65,8 @@ pub fn run() {
             commands::set_multi_printer_mode,
             commands::export_workspace_profile,
             commands::import_workspace_profile,
+            commands::export_portable_profile,
+            commands::import_portable_profile,
             commands::start_all_profiles,
             commands::apply_profile_settings,
             commands::get_profiles_location,
