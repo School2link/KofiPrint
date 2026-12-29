@@ -2586,6 +2586,55 @@ mod tests {
         path
     }
 
+    fn classic_xref_pdf_bytes(page_count: u32) -> Vec<u8> {
+        let mut bytes = b"%PDF-1.4\n".to_vec();
+        let mut offsets: Vec<(u32, usize)> = Vec::new();
+        let mut add_obj = |num: u32, body: String| {
+            offsets.push((num, bytes.len()));
+            bytes.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        add_obj(1, "<< /Type /Catalog /Pages 2 0 R >>".to_string());
+        let page_ids: Vec<u32> = (0..page_count).map(|i| 3 + i * 2).collect();
+        let kids = page_ids
+            .iter()
+            .map(|id| format!("{id} 0 R"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        add_obj(
+            2,
+            format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"),
+        );
+        for i in 0..page_count {
+            let page_id = 3 + i * 2;
+            let content_id = page_id + 1;
+            add_obj(
+                page_id,
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R >>"
+                ),
+            );
+            add_obj(content_id, "<< /Length 0 >>\nstream\n\nendstream".to_string());
+        }
+        let xref_offset = bytes.len();
+        let object_count = 2 + page_count * 2;
+        let size = object_count + 1;
+        bytes.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+        bytes.extend_from_slice(b"0000000000 65535 f \n");
+        for (num, offset) in &offsets {
+            if *num == 0 {
+                continue;
+            }
+            bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        bytes.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        bytes
+    }
+
     fn pdf_page_count(path: &Path) -> usize {
         LopdfDocument::load(path).unwrap().get_pages().len()
     }
@@ -2833,8 +2882,7 @@ mod tests {
         // Microsoft Print to PDF writes xref offsets one byte low, so lopdf
         // reads the trailer but zero objects ("0 pp" / "has no pages").
         let dir = tempfile::tempdir().unwrap();
-        let pdf = text_pdf_with_pages(dir.path(), 3);
-        let mut bytes = std::fs::read(&pdf).unwrap();
+        let mut bytes = classic_xref_pdf_bytes(3);
         let (_, xref_start) = find_trailer_startxref(&bytes).unwrap();
         assert_eq!(&bytes[xref_start..xref_start + 4], b"xref");
         let (_, mut pos) = next_line(&bytes, xref_start).unwrap();
@@ -2875,8 +2923,7 @@ mod tests {
     #[tokio::test]
     async fn transform_works_for_shifted_xref() {
         let dir = tempfile::tempdir().unwrap();
-        let pdf = text_pdf_with_pages(dir.path(), 3);
-        let mut bytes = std::fs::read(&pdf).unwrap();
+        let mut bytes = classic_xref_pdf_bytes(3);
         let (_, xref_start) = find_trailer_startxref(&bytes).unwrap();
         let (_, mut pos) = next_line(&bytes, xref_start).unwrap();
         let (hdr_end, next) = next_line(&bytes, pos).unwrap();
